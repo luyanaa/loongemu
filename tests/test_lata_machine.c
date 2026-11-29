@@ -231,12 +231,21 @@ static void scenario_timer(void)
     CHECK(machine.cpu[0].timer.cpu == 0 && machine.cpu[1].timer.cpu == 1,
           "timer: each CPU drives its own banked interface");
 
-    /* Guest bring-up enables its own timer PPI in its banked ISENABLER
-     * (bit 30), then arms the timer; it stays quiet while disabled. */
+    /* Guest bring-up: enable the timer PPI (bit 30) in its banked ISENABLER,
+     * then arm the machine's own CPU-1 timer (the guest's timer is the
+     * machine's per-CPU timer in the SBSA model). */
     lata_machine_mmio_write(&machine, 1, GICD(&machine) + 0x100u, 4,
                             1u << 30);
+    /* Arm the compare into the future (cval = now + 50), then enable. */
     lata_machine_mmio_write(&machine, 1,
-                            LATA_MACHINE_CNTP_CTL0 + 0x100u + 0x08u, 4, 100);
+                            LATA_MACHINE_CNTP_CTL0 + 0x100u + 0x08u, 4,
+                            100); /* compare at now=100, past both ticks */
+    lata_machine_mmio_write(&machine, 1,
+                            LATA_MACHINE_CNTP_CTL0 + 0x100u + 0x00u, 4,
+                            LATA_TIMER_CTL_ENABLE);
+    lata_machine_mmio_write(&machine, 1,
+                            LATA_MACHINE_CNTP_CTL0 + 0x100u + 0x08u, 4,
+                            100); /* compare at now=100, past both ticks */
     lata_machine_tick(&machine, 50);
     CHECK(machine.wake_events_total == 0,
           "timer: armed but disabled, no wake");

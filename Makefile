@@ -737,6 +737,7 @@ LATA_BARE_CFLAGS := --target=loongarch64-unknown-none-elf -ffreestanding -nostdl
                -I lata/compat -I . -I target/arm/lata/include -I shared/pvir/include -I target/arm/lata \
                -I shared/backend/loongarch/include \
                -I latx/compat -I latx/include -I latx/upstream/include \
+               -I include \
                -isystem $(shell $(CLANG) -print-resource-dir)/include
 
 # ---- bare-metal RISC-V -> LoongArch translator smoke ----
@@ -886,6 +887,63 @@ latr-fault-diff:
 	     exit 1; \
 	 fi; \
 	 echo "latr-fault-diff: PASS $$latr_sig"
+
+# LATA two-vCPU SMP bring-up image: guest AArch64 -> flat binary -> embedded
+# blob -> LoongArch driver ELF -> QEMU run with -smp 2.
+lata-smp-image: build/bare_lata_smp.elf
+
+build/lata_smp_guest.elf: baremetal/bare/lata_smp_guest.S
+	@mkdir -p build
+	$(CLANG) --target=aarch64-unknown-none-elf -march=armv8-a \
+	         -ffreestanding -nostdlib -fuse-ld=lld \
+	         -Wl,--no-relax -Wl,-Ttext=0x80000000 $< -o $@
+
+build/lata_smp_guest.bin: build/lata_smp_guest.elf
+	$(OBJCOPY) -O binary $< $@
+
+build/lata_smp_blob.o: baremetal/bare/lata_smp_blob.S build/lata_smp_guest.bin
+	@mkdir -p build
+	$(CLANG) $(LATA_BARE_CFLAGS) -DLATA_MACHINE_TRACE -c $< -o $@
+
+build/lata_machine_bare.o: src/lata_machine.c include/loongemu/lata-machine.h
+	@mkdir -p build
+	$(CLANG) $(LATA_BARE_CFLAGS) -DLATA_MACHINE_TRACE -c $< -o $@
+
+build/lata_gic_bare.o: src/lata_gic.c include/loongemu/lata_gic.h
+	@mkdir -p build
+	$(CLANG) $(LATA_BARE_CFLAGS) -c $< -o $@
+
+build/lata_timer_bare.o: src/lata_timer.c include/loongemu/lata_timer.h
+	@mkdir -p build
+	$(CLANG) $(LATA_BARE_CFLAGS) -c $< -o $@
+
+build/lata_fdt_bare.o: target/arm/lata/lata-fdt.c target/arm/lata/include/lata-fdt.h
+	@mkdir -p build
+	$(CLANG) $(LATA_BARE_CFLAGS) -c $< -o $@
+
+build/bare_lata_smp.elf: baremetal/bare/lata_smp_test.c \
+                         build/lata_smp_blob.o \
+                         build/lata_machine_bare.o build/lata_gic_bare.o \
+                         build/lata_timer_bare.o build/lata_fdt_bare.o \
+                         lata-core \
+                         build/lata_miniglib.o build/lata_libc_min.o \
+                         baremetal/bare/bare.lds
+	@mkdir -p build
+	$(CLANG) $(LATA_BARE_CFLAGS) -c $< -o build/lata_smp_test.o
+	$(LD_LLD) --emit-relocs -T baremetal/bare/bare.lds -e _start \
+	   build/lata_smp_test.o build/lata_smp_blob.o \
+	   build/lata_machine_bare.o build/lata_gic_bare.o \
+	   build/lata_timer_bare.o build/lata_fdt_bare.o \
+	   build/lata_miniglib.o build/lata_libc_min.o \
+	   lata/build/liblata_core.a -o $@
+
+lata-smp-run: lata-smp-image
+	@env QEMU_BIN="$(QLVZ_REPO)" QEMU_KERNEL="build/bare_lata_smp.elf" \
+	     QEMU_LOG="build/lata_smp.log" QEMU_DONE="lata-smp: done" \
+	     QEMU_TIMEOUT=60 CPU=max \
+	     bash scripts/run_qemu_lata.sh
+	@grep -a "lata-smp" build/lata_smp.log | head -12
+	@grep -qa "lata-smp: PASS" build/lata_smp.log
 
 latr-smp-image: build/bare_latr_smp.elf
 

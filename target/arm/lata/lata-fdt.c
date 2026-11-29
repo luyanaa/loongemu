@@ -3,6 +3,9 @@
 
 #include "include/lata-fdt.h"
 
+/* Weak trace hook: the bare-metal driver overrides it with a UART print. */
+__attribute__((weak)) void lata_fdt_trace(const char *msg) { (void)msg; }
+
 static void put_be32(uint8_t *p, uint32_t value)
 {
     p[0] = (uint8_t)(value >> 24);
@@ -91,6 +94,7 @@ bool lata_fdt_finish(LataFdt *fdt, uint32_t *size)
 
 void lata_fdt_begin_node(LataFdt *fdt, const char *name)
 {
+    lata_fdt_trace(name);
     append_cell(fdt, LATA_FDT_BEGIN_NODE);
     append_bytes(fdt, name, (uint32_t)strlen(name) + 1u);
 }
@@ -122,7 +126,10 @@ static uint32_t string_offset(LataFdt *fdt, const char *name)
 void lata_fdt_prop_cells(LataFdt *fdt, const char *name, const uint32_t *cells,
                          uint32_t count)
 {
-    uint32_t off = string_offset(fdt, name);
+    uint32_t off;
+
+    lata_fdt_trace(name);
+    off = string_offset(fdt, name);
 
     if (fdt->failed) {
         return;
@@ -149,7 +156,10 @@ void lata_fdt_prop_u64(LataFdt *fdt, const char *name, uint64_t value)
 
 void lata_fdt_prop_str(LataFdt *fdt, const char *name, const char *value)
 {
-    uint32_t off = string_offset(fdt, name);
+    uint32_t off;
+
+    lata_fdt_trace(name);
+    off = string_offset(fdt, name);
     uint32_t len = (uint32_t)strlen(value) + 1u;
 
     if (fdt->failed) {

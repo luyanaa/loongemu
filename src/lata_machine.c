@@ -1,4 +1,3 @@
-#include <stdio.h>
 #include <string.h>
 
 #include "loongemu/lata-machine.h"
@@ -657,12 +656,13 @@ int lata_machine_build_dtb(LataMachine *m)
     lata_fdt_begin_node(&fdt, "cpus");
     lata_fdt_prop_u32(&fdt, "#address-cells", 1);
     lata_fdt_prop_u32(&fdt, "#size-cells", 0);
+    static const char *const cpu_node_names[LATA_MACHINE_MAX_CPU] = {
+        "cpu@0", "cpu@1", "cpu@2", "cpu@3"
+    };
     for (cpu = 0; cpu < m->ncpu; cpu++) {
-        char name[16];
         uint32_t release_hi, release_lo;
 
-        snprintf(name, sizeof(name), "cpu@%u", cpu);
-        lata_fdt_begin_node(&fdt, name);
+        lata_fdt_begin_node(&fdt, cpu_node_names[cpu]);
         lata_fdt_prop_str(&fdt, "device_type", "cpu");
         lata_fdt_prop_u32(&fdt, "reg", cpu);
         lata_fdt_prop_str(&fdt, "enable-method", "spin-table");

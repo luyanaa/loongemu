@@ -47,6 +47,8 @@ SECTIONS {
    * store at VIRT_HIGHMEM_BASE puts it in real highmem RAM where there is
    * room to grow. NOLOAD: the guest kernel initializes its own memory.
    */
-  .guest_ram 0x80000000 (NOLOAD) : { *(.guest_ram*) } :guestram
+  .guest_ram 0x40000000 (NOLOAD) : { *(.guest_ram*) } :guestram
+.machine_ram 0x40000000 (NOLOAD) : { *(.machine_ram*) } :guestram
   _guest_ram_end = .;
 }
+
