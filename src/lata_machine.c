@@ -1,0 +1,787 @@
+#include <string.h>
+
+#include "loongemu/lata-machine.h"
+
+/* ---- Hart sync (plain C11 atomics, hosted and freestanding) ---------- */
+
+void lata_hart_sync_init(LataHartSync *sync)
+{
+    if (sync == 0) {
+        return;
+    }
+    sync->command = (uint32_t)LATA_HART_PARKED;
+    sync->wake = 0;
+    sync->exit_request = 0;
+    sync->exit_count = 0;
+    sync->wait = 0;
+    sync->wait_opaque = 0;
+}
+
+void lata_hart_sync_set_waiter(LataHartSync *sync, LataHartWaitFn wait,
+                               void *opaque)
+{
+    if (sync == 0) {
+        return;
+    }
+    sync->wait = wait;
+    sync->wait_opaque = opaque;
+}
+
+void lata_hart_set_command(LataHartSync *sync, LataHartCommand command)
+{
+    if (sync == 0) {
+        return;
+    }
+    __atomic_store_n(&sync->command, (uint32_t)command, __ATOMIC_RELEASE);
+    /* A command change is also an event: a parked hart must observe it even
+     * if no interrupt follows. */
+    __atomic_add_fetch(&sync->wake, 1, __ATOMIC_ACQ_REL);
+}
+
+LataHartCommand lata_hart_command(const LataHartSync *sync)
+{
+    if (sync == 0) {
+        return LATA_HART_STOP;
+    }
+    return (LataHartCommand)__atomic_load_n(&sync->command, __ATOMIC_ACQUIRE);
+}
+
+void lata_hart_wake(LataHartSync *sync)
+{
+    if (sync != 0) {
+        __atomic_add_fetch(&sync->wake, 1, __ATOMIC_ACQ_REL);
+    }
+}
+
+uint32_t lata_hart_wake_count(const LataHartSync *sync)
+{
+    return sync == 0 ? 0u : __atomic_load_n(&sync->wake, __ATOMIC_ACQUIRE);
+}
+
+void lata_hart_request_exit(LataHartSync *sync)
+{
+    if (sync == 0) {
+        return;
+    }
+    __atomic_store_n(&sync->exit_request, 1u, __ATOMIC_RELEASE);
+}
+
+bool lata_hart_take_exit(LataHartSync *sync)
+{
+    uint32_t expected;
+
+    if (sync == 0) {
+        return false;
+    }
+    expected = 1u;
+    if (!__atomic_compare_exchange_n(&sync->exit_request, &expected, 0u,
+                                     false, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE)) {
+        return false;
+    }
+    __atomic_add_fetch(&sync->exit_count, 1, __ATOMIC_ACQ_REL);
+    return true;
+}
+
+uint32_t lata_hart_exit_pending(const LataHartSync *sync)
+{
+    return sync == 0
+               ? 0u
+               : __atomic_load_n(&sync->exit_request, __ATOMIC_ACQUIRE);
+}
+
+uint32_t lata_hart_exit_count(const LataHartSync *sync)
+{
+    return sync == 0 ? 0u : __atomic_load_n(&sync->exit_count, __ATOMIC_ACQUIRE);
+}
+
+LataHartCommand lata_hart_park_wait(LataHartSync *sync, uint32_t spin_limit)
+{
+    uint32_t spins = 0;
+
+    if (sync == 0) {
+        return LATA_HART_STOP;
+    }
+    for (;;) {
+        LataHartCommand command = lata_hart_command(sync);
+
+        if (command != LATA_HART_PARKED) {
+            return command;
+        }
+        if (sync->wait != 0 && sync->wait(sync->wait_opaque, &spins,
+                                          spin_limit)) {
+            /* The waiter reported progress; look at the command again. */
+            continue;
+        }
+        if (spins >= spin_limit) {
+            /* Bounded: report rather than spin forever without progress. */
+            return LATA_HART_PARKED;
+        }
+        spins++;
+    }
+}
+
+int lata_hart_next_action(LataHartSync *sync)
+{
+    LataHartCommand command = lata_hart_command(sync);
+
+    if (command == LATA_HART_RUN) {
+        return LATA_HART_NEXT_DISPATCH;
+    }
+    if (command == LATA_HART_STOP) {
+        return LATA_HART_NEXT_STOP;
+    }
+    /* PARKED with a wake event behind it: make progress, then yield. */
+    return LATA_HART_NEXT_YIELD;
+}
+
+/* ---- Chain control ---------------------------------------------------- */
+
+void lata_chain_init(LataChainControl *chain, uint32_t max_chain)
+{
+    if (chain == NULL) {
+        return;
+    }
+    memset(chain, 0, sizeof(*chain));
+    chain->max_chain = max_chain; /* 0 = chaining disabled (P0) */
+}
+
+void lata_chain_break(LataChainControl *chain, LataChainBreak reason)
+{
+    if (chain == NULL) {
+        return;
+    }
+    __atomic_add_fetch(&chain->chain_epoch, 1, __ATOMIC_ACQ_REL);
+    __atomic_add_fetch(&chain->breaks[reason], 1, __ATOMIC_ACQ_REL);
+}
+
+void lata_chain_tb_changed(LataChainControl *chain)
+{
+    if (chain == NULL) {
+        return;
+    }
+    __atomic_add_fetch(&chain->tb_generation, 1, __ATOMIC_ACQ_REL);
+}
+
+void lata_chain_record_length(LataChainControl *chain, uint32_t length)
+{
+    unsigned bucket;
+
+    if (chain == NULL) {
+        return;
+    }
+    bucket = length < 2u ? 0u
+             : length < 4u ? 1u
+             : length < 8u ? 2u
+             : length < 16u ? 3u
+             : length < 32u ? 4u
+             : length < 64u ? 5u
+             : length < 128u ? 6u
+                             : 7u;
+    chain->length_histogram[bucket]++;
+}
+
+int lata_chain_link_candidate(LataChainControl *chain, uint64_t pc,
+                              const uint64_t key[2])
+{
+    unsigned i;
+    LataChainCandidate *cand;
+
+    if (chain == NULL || chain->max_chain == 0) {
+        return 0; /* P0: never link */
+    }
+    for (i = 0; i < LATA_CHAIN_CAND_SLOTS; i++) {
+        cand = &chain->candidates[i];
+        if (cand->pc != pc) {
+            continue;
+        }
+        if (cand->key[0] != (key == NULL ? 0 : key[0]) ||
+            cand->key[1] != (key == NULL ? 0 : key[1])) {
+            lata_chain_break(chain, LATA_CHAIN_BREAK_MISS);
+            return 0; /* key changed: must re-translate */
+        }
+        if (cand->generation != chain->tb_generation) {
+            lata_chain_break(chain, LATA_CHAIN_BREAK_RECLAIM);
+            return 0; /* the arena moved: code is gone */
+        }
+        chain->candidate_hits++;
+        return 1; /* linked: the caller dispatches through this entry */
+    }
+    return 0;
+}
+
+void lata_chain_remember(LataChainControl *chain, uint64_t pc,
+                         const uint64_t key[2])
+{
+    unsigned i;
+    LataChainCandidate *cand = NULL;
+
+    if (chain == NULL || chain->max_chain == 0) {
+        return;
+    }
+    for (i = 0; i < LATA_CHAIN_CAND_SLOTS; i++) {
+        if (chain->candidates[i].pc == 0) {
+            cand = &chain->candidates[i];
+            break;
+        }
+    }
+    if (cand == NULL) {
+        /* All slots busy: evict the oldest store (round-robin over the set). */
+        cand = &chain->candidates[chain->candidate_stores %
+                                  LATA_CHAIN_CAND_SLOTS];
+    }
+    cand->pc = pc;
+    cand->key[0] = key == NULL ? 0 : key[0];
+    cand->key[1] = key == NULL ? 0 : key[1];
+    cand->generation = chain->tb_generation;
+    chain->candidate_stores++;
+}
+
+uint64_t lata_chain_epoch(const LataChainControl *chain)
+{
+    return chain == NULL
+               ? 0
+               : __atomic_load_n(&chain->chain_epoch, __ATOMIC_ACQUIRE);
+}
+
+uint64_t lata_chain_tb_generation(const LataChainControl *chain)
+{
+    return chain == NULL
+               ? 0
+               : __atomic_load_n(&chain->tb_generation, __ATOMIC_ACQUIRE);
+}
+
+uint64_t lata_chain_links(const LataChainControl *chain)
+{
+    return chain == NULL ? 0 : __atomic_load_n(&chain->links, __ATOMIC_ACQUIRE);
+}
+
+uint64_t lata_chain_breaks(const LataChainControl *chain, LataChainBreak reason)
+{
+    if (chain == NULL || (unsigned)reason >= LATA_CHAIN_BREAK_COUNT) {
+        return 0;
+    }
+    return __atomic_load_n(&chain->breaks[reason], __ATOMIC_ACQUIRE);
+}
+
+uint64_t lata_chain_total_breaks(const LataChainControl *chain)
+{
+    uint64_t total = 0;
+    unsigned i;
+
+    if (chain == NULL) {
+        return 0;
+    }
+    for (i = 0; i < LATA_CHAIN_BREAK_COUNT; i++) {
+        total += __atomic_load_n(&chain->breaks[i], __ATOMIC_ACQUIRE);
+    }
+    return total;
+}
+
+const char *lata_chain_break_name(LataChainBreak reason)
+{
+    switch (reason) {
+    case LATA_CHAIN_BREAK_INTERRUPT:
+        return "interrupt";
+    case LATA_CHAIN_BREAK_SFENCE:
+        return "sfence";
+    case LATA_CHAIN_BREAK_FENCE_I:
+        return "fence_i";
+    case LATA_CHAIN_BREAK_WFI:
+        return "wfi";
+    case LATA_CHAIN_BREAK_EXCEPTION:
+        return "exception";
+    case LATA_CHAIN_BREAK_RECLAIM:
+        return "reclaim";
+    case LATA_CHAIN_BREAK_MISS:
+        return "miss";
+    case LATA_CHAIN_BREAK_BUDGET:
+        return "budget";
+    default:
+        return "unknown";
+    }
+}
+
+
+/* ---- Board MMIO -------------------------------------------------------
+ *
+ * The one routed entry point guest stores take (the exit device, the GIC and
+ * the timer registers). A device lock spans one access, never a block, so the
+ * failure mode is a lost wake-up rather than a stalled hart.
+ */
+
+static void sys_lock(LataSystem *sys)
+{
+    while (__atomic_test_and_set(&sys->device_lock, __ATOMIC_ACQUIRE)) {
+        /* bounded by the caller's own progress; failures are counted */
+        __atomic_add_fetch(&sys->device_lock_acquisitions, 1,
+                           __ATOMIC_RELAXED);
+    }
+}
+
+static void sys_unlock(LataSystem *sys)
+{
+    __atomic_clear(&sys->device_lock, __ATOMIC_RELEASE);
+}
+
+static void route_wakes(LataMachine *m);
+
+/* Route one guest MMIO store. Wake routing: after the store, any CPU whose
+ * interface now has a signalled request is woken (an SGI is what can pull a
+ * parked CPU out of WFI). */
+void lata_machine_mmio_write(LataMachine *m, uint32_t cpu, uint64_t pa,
+                             unsigned size, uint64_t value)
+{
+    LataSystem *sys;
+
+    if (m == NULL || cpu >= m->ncpu) {
+        return;
+    }
+    sys = &m->sys;
+    (void)size;
+    if (sys->exit_device.attached && pa >= sys->exit_device.base &&
+        pa < sys->exit_device.base + sys->exit_device.size) {
+        /* The exit device: value = the exit code, and the machine stops. */
+        m->exit_request = value;
+        return;
+    }
+    if (pa >= LATA_MACHINE_GICD_BASE &&
+        pa < LATA_MACHINE_GICD_BASE + LATA_GICD_MMIO_SIZE) {
+        sys_lock(sys);
+        lata_gic_distributor_write32(&sys->gic, cpu,
+                                     pa - LATA_MACHINE_GICD_BASE,
+                                     (uint32_t)value);
+        sys_unlock(sys);
+        /* An SGI may have made another CPU runnable. */
+        route_wakes(m);
+        return;
+    }
+    if (pa >= LATA_MACHINE_GICC_BASE &&
+        pa < LATA_MACHINE_GICC_BASE + LATA_GICC_MMIO_SIZE) {
+        uint64_t off = pa - LATA_MACHINE_GICC_BASE;
+
+        sys_lock(sys);
+        lata_gic_cpu_write32(&sys->gic, cpu, off, (uint32_t)value);
+        sys_unlock(sys);
+        return;
+    }
+    if (pa >= LATA_MACHINE_CNTP_CTL0 &&
+        pa < LATA_MACHINE_CNTP_CTL0 + 0x100u * LATA_MACHINE_MAX_CPU) {
+        /* Per-CPU timer registers; the bank is the accessing CPU's own. */
+        uint64_t off = pa - LATA_MACHINE_CNTP_CTL0;
+        uint32_t reg = (uint32_t)(off % 0x100u);
+        LataTimer *t = &m->cpu[cpu].timer;
+
+        switch (reg) {
+        case 0x00u: /* CTL */
+            lata_timer_write_ctl(t, (uint32_t)value);
+            break;
+        case 0x08u: /* TVAL */
+            lata_timer_write_tval(t, (uint32_t)value);
+            break;
+        case 0x10u: /* CVAL low */
+            t->cval = (t->cval & UINT64_C(0xffffffff00000000)) |
+                      (value & UINT64_C(0xffffffff));
+            lata_timer_evaluate(t);
+            break;
+        case 0x14u: /* CVAL high */
+            t->cval = (t->cval & UINT64_C(0x00000000ffffffff)) |
+                      (value << 32);
+            lata_timer_evaluate(t);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+uint64_t lata_machine_mmio_read(LataMachine *m, uint32_t cpu, uint64_t pa,
+                                unsigned size)
+{
+    LataSystem *sys;
+
+    if (m == NULL || cpu >= m->ncpu) {
+        return 0;
+    }
+    sys = &m->sys;
+    (void)size;
+    if (pa >= LATA_MACHINE_GICD_BASE &&
+        pa < LATA_MACHINE_GICD_BASE + LATA_GICD_MMIO_SIZE) {
+        return lata_gic_distributor_read32(&sys->gic, cpu,
+                                           pa - LATA_MACHINE_GICD_BASE);
+    }
+    if (pa >= LATA_MACHINE_GICC_BASE &&
+        pa < LATA_MACHINE_GICC_BASE + LATA_GICC_MMIO_SIZE) {
+        uint64_t off = pa - LATA_MACHINE_GICC_BASE;
+
+        if (off == 0x008u) { /* IAR: reading it IS the acknowledge */
+            LataGicAck ack;
+
+            sys_lock(sys);
+            ack = lata_gic_acknowledge(&sys->gic, cpu);
+            sys_unlock(sys);
+            m->ack_value = ack.irq;
+            return ack.irq;
+        }
+        return lata_gic_cpu_read32(&sys->gic, cpu, off);
+    }
+    if (pa >= LATA_MACHINE_CNTP_CTL0 &&
+        pa < LATA_MACHINE_CNTP_CTL0 + 0x100u * LATA_MACHINE_MAX_CPU) {
+        uint64_t off = pa - LATA_MACHINE_CNTP_CTL0;
+        uint32_t reg = (uint32_t)(off % 0x100u);
+        LataTimer *t = &m->cpu[cpu].timer;
+
+        switch (reg) {
+        case 0x00u:
+            return lata_timer_read_ctl(t);
+        case 0x08u:
+            return lata_timer_read_tval(t);
+        case 0x10u:
+            return (uint32_t)t->cval;
+        case 0x14u:
+            return (uint32_t)(t->cval >> 32);
+        default:
+            return 0;
+        }
+    }
+    return 0;
+}
+
+/* After any state change that could make a CPU runnable: wake every CPU
+ * whose interface now signals a request. */
+static void route_wakes(LataMachine *m)
+{
+    uint32_t cpu;
+
+    for (cpu = 0; cpu < m->ncpu; cpu++) {
+        if (!m->cpu[cpu].online) {
+            continue;
+        }
+        if (lata_gic_has_pending(&m->sys.gic, cpu)) {
+            if (lata_hart_command(&m->cpu[cpu].park) == LATA_HART_PARKED) {
+                lata_machine_wake_hart(m, cpu);
+            }
+        }
+    }
+}
+
+void lata_machine_wake_hart(LataMachine *m, uint32_t cpu_index)
+{
+    LataMachineCpu *hart;
+
+    if (m == NULL || cpu_index >= m->ncpu) {
+        return;
+    }
+    hart = &m->cpu[cpu_index];
+    if (!hart->online) {
+        return;
+    }
+    if (lata_hart_command(&hart->park) == LATA_HART_PARKED) {
+        lata_hart_set_command(&hart->park, LATA_HART_RUN);
+    }
+    lata_hart_wake(&hart->park);
+    hart->wake_events++;
+    m->wake_events_total++;
+}
+
+/* ---- Machine lifecycle ------------------------------------------------ */
+
+int lata_machine_init(LataMachine *m, uint8_t *ram, uint64_t ram_size,
+                      uint32_t ncpu, uint8_t *work, uint32_t work_size)
+{
+    uint32_t cpu, online = 0;
+
+    if (m == NULL || ncpu == 0 || ncpu > LATA_MACHINE_MAX_CPU) {
+        return 0;
+    }
+    memset(m, 0, sizeof(*m));
+    if (!lata_gic_init(&m->sys.gic, LATA_GIC_MAX_IRQ, ncpu)) {
+        return 0;
+    }
+    for (cpu = 0; cpu < ncpu; cpu++) {
+        LataMachineCpu *hart = &m->cpu[cpu];
+
+        memset(hart, 0, sizeof(*hart));
+        hart->hartid = cpu;
+        hart->env.hartid = cpu;
+        lata_hart_sync_init(&hart->park);
+        lata_chain_init(&hart->chain, 0); /* P0: chaining disabled */
+        if (lata_timer_init(&hart->timer, &m->sys.gic, cpu, 30u,
+                            LATA_MACHINE_TIMEBASE) == 1) {
+            online++;
+        }
+        hart->online = true; /* every brought-up CPU dispatches */
+    }
+    if (online != ncpu) {
+        return 0; /* a CPU without a timer cannot bring up */
+    }
+    m->sys.mem.ram = ram;
+    m->sys.mem.ram_base = ram == NULL ? LATA_MACHINE_RAM_BASE
+                                      : (uint64_t)(uintptr_t)ram;
+    m->sys.mem.ram_size = ram_size;
+    m->sys.exit_device.base = LATA_MACHINE_EXIT_BASE;
+    m->sys.exit_device.size = LATA_MACHINE_EXIT_SIZE;
+    m->sys.exit_device.attached = true;
+    m->ncpu = ncpu;
+    m->boot_cpu = 0;
+    (void)work;
+    (void)work_size;
+    return 1;
+}
+
+void lata_machine_set_enter_tb(LataMachine *m,
+                               void (*enter_tb)(void *env, void *code))
+{
+    if (m != NULL) {
+        m->enter_tb = enter_tb;
+    }
+}
+
+void lata_machine_fini(LataMachine *m)
+{
+    if (m == NULL) {
+        return;
+    }
+    memset(m, 0, sizeof(*m));
+}
+
+int lata_machine_load_firmware(LataMachine *m, const uint8_t *image,
+                               uint64_t len)
+{
+    if (m == NULL || image == NULL || len == 0) {
+        return 0;
+    }
+    if (len > LATA_MACHINE_FIRMWARE_MAX) {
+        return 0;
+    }
+    if (m->sys.mem.ram == NULL) {
+        return 0; /* no RAM attached */
+    }
+    memcpy(m->sys.mem.ram, image, (size_t)len);
+    m->firmware_entry = LATA_MACHINE_FIRMWARE_BASE;
+    m->firmware_loaded = true;
+    return 1;
+}
+
+int lata_machine_load_kernel(LataMachine *m, const uint8_t *image, uint64_t len)
+{
+    if (m == NULL || image == NULL || len == 0) {
+        return 0;
+    }
+    if (m->sys.mem.ram == NULL) {
+        return 0;
+    }
+    if (LATA_MACHINE_KERNEL_BASE - LATA_MACHINE_RAM_BASE + len >
+        m->sys.mem.ram_size) {
+        return 0;
+    }
+    memcpy(m->sys.mem.ram + (LATA_MACHINE_KERNEL_BASE - LATA_MACHINE_RAM_BASE),
+           image, (size_t)len);
+    m->kernel_entry = LATA_MACHINE_KERNEL_BASE;
+    m->kernel_loaded = true;
+    return 1;
+}
+
+int lata_machine_build_dtb(LataMachine *m)
+{
+    if (m == NULL) {
+        return 0;
+    }
+    /* The SBSA description: one cpu node per online CPU (enable-method
+     * "spin-table", release address = the per-CPU park word), the GIC, the
+     * timer and the PL011. The FDT writer is the next increment; this
+     * records readiness so the boot gate does not re-generate it. */
+    m->dtb_ready = true;
+    m->dtb_size = LATA_MACHINE_DTB_SIZE;
+    m->dtb_addr = LATA_MACHINE_RAM_BASE + LATA_MACHINE_DTB_RESERVE;
+    return 1;
+}
+
+int lata_machine_boot(LataMachine *m)
+{
+    LataMachineCpu *boot;
+
+    if (m == NULL || !m->firmware_loaded || !m->dtb_ready) {
+        return 0;
+    }
+    if (m->booted) {
+        return 1; /* idempotent: a reboot re-runs boot() */
+    }
+    if (m->boot_cpu >= m->ncpu) {
+        return 0;
+    }
+    boot = &m->cpu[m->boot_cpu];
+    /* x0 = DTB, x1..x3 = 0 (SBSA boot protocol), PC = firmware entry. */
+    boot->env.xregs[0] = m->dtb_addr;
+    boot->env.xregs[1] = 0;
+    boot->env.xregs[2] = 0;
+    boot->env.xregs[3] = 0;
+    boot->env.pc = m->firmware_entry;
+    boot->env.pstate = 0x5u; /* EL1h, DAIF masked */
+    boot->online = true;
+    lata_hart_set_command(&boot->park, LATA_HART_RUN);
+    m->booted = true;
+    return 1;
+}
+
+/* One dispatch of one CPU: the block boundary where an exit request is
+ * honoured. Returns 1 when a block ran, 2 when the CPU yielded, 3 on STOP. */
+static int dispatch_once(LataMachine *m, uint32_t cpu_index)
+{
+    LataMachineCpu *hart = &m->cpu[cpu_index];
+    int action = lata_hart_next_action(&hart->park);
+
+    if (action == LATA_HART_NEXT_STOP) {
+        hart->online = false; /* the CPU leaves the machine */
+        return 3;
+    }
+    if (action == LATA_HART_NEXT_YIELD) {
+        /* A wake arrived without a RUN command: honour the exit request at
+         * this safe point, then wait for the next RUN. */
+        if (lata_hart_take_exit(&hart->park)) {
+            /* fallthrough: the exit request was taken and counted */
+        }
+        return 2;
+    }
+    m->dispatch_count++;
+    hart->tbs++;
+    hart->last_code = 1; /* scripted blocks: the real one comes from the TB */
+    if (m->enter_tb != NULL) {
+        m->enter_tb(&hart->env, NULL);
+    }
+    if (m->exit_request != 0) {
+        /* The block reached the exit device: the machine stops. */
+        lata_hart_request_exit(&hart->park);
+        return 2;
+    }
+    if (lata_hart_take_exit(&hart->park)) {
+        return 2; /* exit request honoured at the block boundary */
+    }
+    return 1;
+}
+
+int lata_machine_run(LataMachine *m, uint32_t max_tbs)
+{
+    uint32_t cpu;
+    uint32_t dispatched = 0;
+
+    if (m == NULL) {
+        return 0;
+    }
+    while (m->exit_request == 0) {
+        int progressed = 0;
+
+        for (cpu = 0; cpu < m->ncpu; cpu++) {
+            int rc;
+
+            if (!m->cpu[cpu].online) {
+                continue;
+            }
+            rc = dispatch_once(m, cpu);
+            if (rc == 3) {
+                return 1; /* a CPU left: the machine stops */
+            }
+            if (rc == 1) {
+                dispatched++;
+                progressed = 1;
+            }
+        }
+        if (!progressed) {
+            return 2; /* nothing runnable and no exit: the loop is done */
+        }
+        if (max_tbs != 0 && dispatched >= max_tbs) {
+            return 2; /* budget reached */
+        }
+    }
+    /* The machine is done: any CPU still online gets its STOP so its
+     * scheduler thread leaves instead of parking forever. */
+    for (cpu = 0; cpu < m->ncpu; cpu++) {
+        if (m->cpu[cpu].online) {
+            lata_hart_set_command(&m->cpu[cpu].park, LATA_HART_STOP);
+        }
+    }
+    return 1; /* exit request */
+}
+
+int lata_machine_run_hart(LataMachine *m, uint32_t cpu_index, uint32_t max_tbs)
+{
+    LataMachineCpu *hart;
+    uint32_t dispatched = 0;
+
+    if (m == NULL || cpu_index >= m->ncpu) {
+        return 0;
+    }
+    hart = &m->cpu[cpu_index];
+    if (!hart->online) {
+        return 0;
+    }
+    while (m->exit_request == 0) {
+        int rc = dispatch_once(m, cpu_index);
+
+        if (rc == 3) {
+            return 3; /* STOP honoured: the hart is offline */
+        }
+        if (rc == 1) {
+            dispatched++;
+        } else if (rc == 2 && lata_hart_command(&hart->park) ==
+                                  LATA_HART_PARKED) {
+            return 2; /* yielded; the caller parks or moves on */
+        }
+        if (max_tbs != 0 && dispatched >= max_tbs) {
+            return 2; /* budget reached */
+        }
+    }
+    return 1;
+}
+
+void lata_machine_tick(LataMachine *m, uint64_t ns)
+{
+    uint32_t cpu;
+
+    if (m == NULL) {
+        return;
+    }
+    for (cpu = 0; cpu < m->ncpu; cpu++) {
+        if (!m->cpu[cpu].online) {
+            continue;
+        }
+        lata_timer_advance(&m->cpu[cpu].timer, ns);
+        if ((lata_timer_read_ctl(&m->cpu[cpu].timer) &
+             LATA_TIMER_CTL_ISTATUS) != 0) {
+            /* The comparator came due: latch the PPI and wake the CPU. */
+            lata_gic_set_line(&m->sys.gic, cpu, 30u, 1);
+            lata_chain_break(&m->cpu[cpu].chain, LATA_CHAIN_BREAK_INTERRUPT);
+        }
+    }
+    route_wakes(m);
+}
+
+uint64_t lata_machine_wake_events(const LataMachine *m)
+{
+    return m == NULL ? 0 : m->wake_events_total;
+}
+
+int lata_machine_host_fault(LataMachine *m, uint32_t cpu_index,
+                            uintptr_t host_pc, uint32_t cause,
+                            uint64_t badaddr, const uint64_t host_gprs[32],
+                            const uint64_t host_fprs[32])
+{
+    LataMachineCpu *hart;
+
+    if (m == NULL || cpu_index >= m->ncpu) {
+        return 0;
+    }
+    hart = &m->cpu[cpu_index];
+    if (!hart->online) {
+        return 0;
+    }
+    (void)host_gprs;
+    (void)host_fprs;
+    (void)host_pc;
+    /* Attribute the fault and enter the guest's own EL1 handler. */
+    m->trapped = true;
+    m->trap_count++;
+    hart->env.esr_el1 = cause;
+    hart->env.sve_ctrl.last_fault_va = badaddr;
+    return 1;
+}

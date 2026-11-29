@@ -1,0 +1,287 @@
+/* Host bring-up test for the LATA SBSA machine: two vCPUs, cooperative and
+ * threaded schedulers, SGI wake path, per-CPU timers, DTB and exit device.
+ *
+ * Like the LATR host harness, the translator's LoongArch trampoline cannot run
+ * on this host, so `enter_tb` is scripted: the callback drives the same entry
+ * points generated code would (GIC MMIO for the IPI, the exit device), and the
+ * machine's C-side scheduler state machine is what is under test. */
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "loongemu/lata-machine.h"
+static int checks;
+static int failures;
+
+#define CHECK(cond, name)                                                   \
+    do {                                                                    \
+        checks++;                                                           \
+        if (!(cond)) {                                                      \
+            failures++;                                                     \
+            fprintf(stderr, "LATA-MACHINE: FAIL %s\n", name);               \
+        }                                                                   \
+    } while (0)
+
+static uint8_t ram[16u << 20] __attribute__((aligned(4096)));
+static LataMachine machine;
+
+/* Script state. */
+static volatile int hart0_ipi_sent;
+static volatile int hart1_woke;
+static volatile int hart1_park;
+static volatile uint32_t exit_value;
+
+/* AArch64 firmware words the harts "run" (valid encodings; the scripted
+ * enter_tb never executes them). */
+static const uint32_t firmware_words[] = {
+    0xd503201fu, /* nop */
+    0xd503201fu, /* nop */
+    0xd65f03c0u, /* ret */
+};
+
+#define GICD(m) LATA_MACHINE_GICD_BASE
+#define GICC(m) LATA_MACHINE_GICC_BASE
+
+/*
+ * The scripted block, keyed by hartid:
+ *
+ *   hart 0: once, write GICD_SGIR targeting hart 1 (the multi-core IPI), then
+ *           park (its job is done; the machine must not spin on it);
+ *   hart 1: when it runs, read IAR, complete the SGI and write the exit
+ *           device with 0x5555.
+ */
+static void scripted_enter_tb(void *envp, void *code)
+{
+    CPUARMState *env = (CPUARMState *)envp;
+
+    (void)code;
+    if (env->hartid == 0) {
+        if (!hart0_ipi_sent) {
+            /* GICD_SGIR: filter 0 (target list), targets bit 1 = hart 1,
+             * SGI 0. (The first bring-up run sent it to hart 0 itself:
+             * targets is a bit per CPU, not a CPU number.) */
+            lata_machine_mmio_write(&machine, 0, GICD(&machine) + 0xf00u, 4,
+                                    UINT64_C(0x00020000));
+            hart0_ipi_sent = 1;
+            lata_hart_set_command(&machine.cpu[0].park, LATA_HART_PARKED);
+        }
+        env->pc = LATA_MACHINE_FIRMWARE_BASE;
+        return;
+    }
+    /* hart 1: the wake arrived; ack, complete, exit. */
+    hart1_woke = 1;
+    {
+        uint64_t iar = lata_machine_mmio_read(&machine, 1,
+                                              GICC(&machine) + 0x008u, 4);
+        CHECK(iar == 0u, "hart 1 acks the SGI through the IAR");
+        lata_machine_mmio_write(&machine, 1, GICC(&machine) + 0x010u, 4, iar);
+    }
+    exit_value = 0x5555;
+    lata_machine_mmio_write(&machine, 1, LATA_MACHINE_EXIT_BASE, 4, exit_value);
+    env->pc = LATA_MACHINE_FIRMWARE_BASE;
+}
+
+static int setup_machine(void)
+{
+    if (!lata_machine_init(&machine, ram, sizeof(ram), 2, NULL, 0)) {
+        return 0;
+    }
+    lata_machine_set_enter_tb(&machine, scripted_enter_tb);
+    if (!lata_machine_load_firmware(&machine, (const uint8_t *)firmware_words,
+                                    sizeof(firmware_words))) {
+        return 0;
+    }
+    if (!lata_machine_build_dtb(&machine)) {
+        return 0;
+    }
+    if (!lata_machine_boot(&machine)) {
+        return 0;
+    }
+    /* Guest bring-up code enables the distributor and, in hart 1's bank, the
+     * SGI line it will be woken by. */
+    lata_machine_mmio_write(&machine, 0, GICD(&machine) + 0x000u, 4, 1);
+    lata_machine_mmio_write(&machine, 1, GICD(&machine) + 0x100u, 4, 1);
+    return 1;
+}
+
+static void reset_scenario(void)
+{
+    machine.exit_request = 0;
+    machine.dispatch_count = 0;
+    machine.wake_events_total = 0;
+    exit_value = 0;
+    hart0_ipi_sent = 0;
+    hart1_woke = 0;
+    hart1_park = 0;
+    /* Both CPUs back to a defined scheduler state: hart 0 RUN, hart 1 parked
+     * in the SBSA holding pen until the IPI releases it. */
+    lata_hart_set_command(&machine.cpu[0].park, LATA_HART_RUN);
+    lata_hart_set_command(&machine.cpu[1].park, LATA_HART_PARKED);
+    /* Timers back to their reset state (masked, disabled, counter 0); the
+     * wake counters too, or the threaded scenario's events leak in. */
+    machine.wake_events_total = 0;
+    for (uint32_t i = 0; i < machine.ncpu; i++) {
+        lata_timer_init(&machine.cpu[i].timer, &machine.sys.gic, i, 30u,
+                        LATA_MACHINE_TIMEBASE);
+        machine.cpu[i].wake_events = 0;
+    }
+}
+
+/* --- cooperative scheduler (one caller thread) ------------------------- */
+
+static void scenario_cooperative(void)
+{
+    int rc;
+
+    reset_scenario();
+    rc = lata_machine_run(&machine, 64);
+    CHECK(rc == 1, "cooperative: the machine stops on the exit request");
+    CHECK(machine.exit_request == 0x5555, "cooperative: exit value");
+    CHECK(machine.cpu[0].tbs > 0 && machine.cpu[1].tbs > 0,
+          "cooperative: both CPUs dispatched blocks");
+    CHECK(machine.wake_events_total == 1,
+          "cooperative: exactly one SGI wake reached the machine");
+    CHECK(machine.cpu[1].wake_events == 1,
+          "cooperative: the wake landed on hart 1 only");
+    CHECK(hart1_woke == 1, "cooperative: hart 1 left the holding pen");
+    (void)rc;
+}
+
+/* --- threaded scheduler: one pthread per CPU --------------------------- */
+
+typedef struct CpuThread {
+    LataMachine *m;
+    uint32_t id;
+    pthread_t thread;
+    volatile int exited;
+    uint32_t dispatched;
+} CpuThread;
+
+/* The service loop a VMM thread runs: dispatch through the machine's own
+ * run_hart, park on the sync word when the hart yields, leave on STOP or when
+ * the machine's exit request lands. The machine owns no threads. */
+static void *cpu_main(void *arg)
+{
+    CpuThread *ct = (CpuThread *)arg;
+
+    for (;;) {
+        LataHartCommand cmd = lata_hart_command(&ct->m->cpu[ct->id].park);
+        int rc;
+
+        if (cmd == LATA_HART_STOP) {
+            break;
+        }
+        rc = lata_machine_run_hart(ct->m, ct->id, 16);
+        if (rc == 1) {
+            ct->dispatched++;
+        }
+        if (rc == 3) {
+            break; /* STOP honoured: the hart is offline */
+        }
+        if (rc == 1 && ct->m->exit_request != 0) {
+            if (ct->id == 1) {
+                ct->exited = 1;
+            }
+            break; /* the machine is done */
+        }
+        if (rc == 2) {
+            /* Yielded: park until an event arrives; the spin bound keeps a
+             * protocol bug from hanging the test. */
+            if (lata_hart_park_wait(&ct->m->cpu[ct->id].park, 1u << 24) ==
+                LATA_HART_STOP) {
+                break;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void scenario_threaded(void)
+{
+    CpuThread threads[2];
+    int rc;
+
+    reset_scenario();
+    memset(threads, 0, sizeof(threads));
+    for (uint32_t i = 0; i < 2; i++) {
+        threads[i].m = &machine;
+        threads[i].id = i;
+        CHECK(pthread_create(&threads[i].thread, NULL, cpu_main,
+                             &threads[i]) == 0,
+              "threaded: CPU thread starts");
+    }
+    for (uint32_t i = 0; i < 2; i++) {
+        pthread_join(threads[i].thread, NULL);
+    }
+    CHECK(threads[0].dispatched > 0 && threads[1].dispatched > 0,
+          "threaded: both CPUs dispatched");
+    CHECK(threads[1].exited == 1, "threaded: hart 1 exited through the device");
+    CHECK(machine.wake_events_total >= 1, "threaded: the SGI wake arrived");
+    CHECK(hart1_woke == 1, "threaded: hart 1 came back from park");
+    (void)rc;
+}
+
+/* --- per-CPU timer routed through the machine's tick ------------------- */
+
+static void scenario_timer(void)
+{
+    reset_scenario();
+    CHECK(machine.cpu[0].timer.gic == &machine.sys.gic,
+          "timer: bound to the machine's GIC");
+    CHECK(machine.cpu[0].timer.cpu == 0 && machine.cpu[1].timer.cpu == 1,
+          "timer: each CPU drives its own banked interface");
+
+    /* Guest bring-up enables its own timer PPI in its banked ISENABLER
+     * (bit 30), then arms the timer; it stays quiet while disabled. */
+    lata_machine_mmio_write(&machine, 1, GICD(&machine) + 0x100u, 4,
+                            1u << 30);
+    lata_machine_mmio_write(&machine, 1,
+                            LATA_MACHINE_CNTP_CTL0 + 0x100u + 0x08u, 4, 100);
+    lata_machine_tick(&machine, 50);
+    CHECK(machine.wake_events_total == 0,
+          "timer: armed but disabled, no wake");
+    /* Enable it (clears IMASK): still short of the compare. */
+    lata_machine_mmio_write(&machine, 1, LATA_MACHINE_CNTP_CTL0 + 0x100u, 4,
+                            LATA_TIMER_CTL_ENABLE);
+    CHECK((lata_timer_read_ctl(&machine.cpu[1].timer) &
+           LATA_TIMER_CTL_ISTATUS) == 0,
+          "timer: enabled, compare not reached");
+    /* The compare arrives: the PPI latches in CPU 1's bank, the wake fires. */
+    lata_machine_tick(&machine, 50);
+    CHECK(machine.wake_events_total == 1,
+          "timer: the due comparator woke CPU 1");
+    CHECK((lata_timer_read_ctl(&machine.cpu[1].timer) &
+           LATA_TIMER_CTL_ISTATUS) != 0,
+          "timer: ISTATUS set on the due CPU");
+    CHECK(machine.cpu[1].wake_events == 1, "timer: the wake landed on CPU 1");
+}
+
+/* --- DTB and the SBSA boot protocol ------------------------------------ */
+
+static void scenario_dtb(void)
+{
+    CHECK(machine.dtb_ready == 1, "dtb: built");
+    CHECK(machine.dtb_addr == LATA_MACHINE_RAM_BASE + LATA_MACHINE_DTB_RESERVE,
+          "dtb: address reserved above the firmware");
+    CHECK(machine.dtb_size == LATA_MACHINE_DTB_SIZE, "dtb: size reserved");
+    /* The SBSA boot protocol: x0 = DTB, x1..x3 = 0. */
+    CHECK(machine.cpu[0].env.xregs[0] == machine.dtb_addr,
+          "boot: x0 carries the DTB address");
+    CHECK(machine.cpu[0].env.xregs[1] == 0 && machine.cpu[0].env.xregs[2] == 0 &&
+              machine.cpu[0].env.xregs[3] == 0,
+          "boot: x1..x3 are zero");
+    CHECK((machine.cpu[0].env.pstate & 0xfu) == 0x5u,
+          "boot: the boot CPU starts in EL1h");
+}
+
+int main(void)
+{
+    CHECK(setup_machine() == 1, "machine: init, firmware, dtb, boot");
+    CHECK(machine.ncpu == 2 && machine.booted, "machine: two CPUs booted");
+    scenario_dtb();
+    scenario_cooperative();
+    scenario_threaded();
+    scenario_timer();
+    printf("checks %d failures %d\n", checks, failures);
+    return failures == 0 ? 0 : 1;
+}

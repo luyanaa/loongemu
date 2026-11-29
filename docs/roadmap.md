@@ -86,6 +86,32 @@ board layer, which does not exist yet for LATA. Still open on the boot
 contract: a LATA machine loop (LATR's `latr_machine.c` is the reference),
 GICv2 SGI/SPI targets beyond CPU 0, and exclusive monitor + LSE atomics (P1).
 
+**Machine layer + multi-core bring-up (SBSA, in progress).** The LATA machine
+now exists, mirroring the LATR machine architecture:
+
+- `src/lata_machine.c` + `include/loongemu/lata-machine.h`: `LataHartSync`
+  (park/wake/exit handshake, C11 atomics, hosted and freestanding),
+  `LataChainControl` (P0 counters, links pinned at 0), `LataSystem` (board:
+  GIC + per-CPU timers + exit device), `LataMachineCpu` and the dispatch
+  loops (`lata_machine_run` cooperative, `lata_machine_run_hart` per pthread,
+  `lata_machine_tick`, `lata_machine_wake_hart`).
+- The GIC went multi-core for it: SGI/PPI banks and CPU interfaces are per
+  processor, `GICD_SGIR` (0xf00) is the architected IPI path (filter 0/1/2),
+  and the machine's MMIO routing wakes every CPU whose interface signals
+  after a distributor write - this is what pulls a parked CPU out of WFI.
+- The IAR read performs the acknowledge (a first version cached the value and
+  left SGIs latched forever - the timer scenario caught it).
+- Host bring-up: `make test-lata-machine` - 29 checks: two vCPUs boot (x0 =
+  DTB, EL1h), hart 0 SGIs hart 1 out of the holding pen, hart 1 acks through
+  the IAR, completes through EOIR and exits through the exit device; the same
+  machine shape runs cooperatively and one pthread per CPU; per-CPU timers
+  fire their banked PPI 30 and wake the owning CPU.
+
+Still open for "SBSA multi-core pulls up": the FDT writer (cpu nodes with
+spin-table enable-method, GIC/timer/UART nodes), the bare-metal two-vCPU
+image (real generated code per hart, LATR's `latr_smp_test.c` shape), and
+exclusive monitor + LSE atomics (P1).
+
 Still open on this line: reusing LATR's arena implementation rather than the same
 policy written twice, owner-side safepoint integration with the machine's halt
 path, and cross-core invalidation once vCPUs run in parallel (that last one is

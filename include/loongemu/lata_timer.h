@@ -31,11 +31,13 @@ typedef struct LataTimer {
     uint64_t cval;        /* CNTP_CVAL */
     uint32_t ctl;         /* CNTP_CTL */
     uint32_t irq_id;      /* PPI/SPI id fed to the GIC */
+    uint32_t cpu;         /* processor whose banked interface this timer uses */
     LataGic *gic;         /* line this timer asserts */
 } LataTimer;
 
-/* Bind the timer to a GIC line. freq_hz is the guest-visible CNTFRQ. */
-int lata_timer_init(LataTimer *t, LataGic *gic, uint32_t irq_id,
+/* Bind the timer to a GIC line of processor `cpu`. freq_hz is the
+ * guest-visible CNTFRQ. */
+int lata_timer_init(LataTimer *t, LataGic *gic, uint32_t cpu, uint32_t irq_id,
                     uint64_t freq_hz);
 
 /* Advance the virtual counter by `ticks` and re-evaluate the compare. */

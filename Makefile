@@ -138,6 +138,20 @@ build/test_lata_gic: tests/test_lata_gic.c src/lata_gic.c src/lata_timer.c \
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I include \
 	      tests/test_lata_gic.c src/lata_gic.c src/lata_timer.c -o $@
 
+# LATA SBSA machine bring-up: two vCPUs, cooperative and threaded.
+test-lata-machine: build/test_lata_machine
+	./build/test_lata_machine
+
+build/test_lata_machine: tests/test_lata_machine.c src/lata_machine.c \
+                         src/lata_gic.c src/lata_timer.c \
+                         include/loongemu/lata-machine.h \
+                         include/loongemu/lata_gic.h include/loongemu/lata_timer.h
+	@mkdir -p build
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -pthread -I include \
+	      -Ilata/compat \
+	      tests/test_lata_machine.c src/lata_machine.c src/lata_gic.c \
+	      src/lata_timer.c -o $@
+
 
 build/test_riscv_acpi: tests/test_riscv_acpi.c src/riscv_acpi.c \
                        include/loongemu/riscv_acpi.h

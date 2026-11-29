@@ -1,6 +1,9 @@
 #ifndef LATA_TARGET_ARM_CPU_H
 #define LATA_TARGET_ARM_CPU_H
-#include "qemu/osdep.h"
+/* Host build: no QEMU osdep; the compat shim only needs stdint. */
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
 #include "cpu.h"
 
 typedef struct ARMCPRegInfo ARMCPRegInfo;
@@ -53,6 +56,10 @@ static inline bool arm_isar_has_aa64_lse(const ARMISAState *isar)
 typedef struct CPUARMState {
     uint64_t xregs[32];
     uint64_t pc;
+    uint32_t hartid;      /* MPIDR-style aff0 for the running CPU */
+    uint64_t sfence_asid; /* last SFENCE.VMA ASID (0 = global) */
+    uint32_t sfence_pending;
+    uint32_t wfi_pending;
     struct {
         /* Keep legacy scalar/FPSR fields ahead of scalable vector state. */
         uint64_t xregs[16];

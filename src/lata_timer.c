@@ -8,7 +8,7 @@ static int timer_condition_met(const LataTimer *t)
     return t->now_ticks >= t->cval;
 }
 
-int lata_timer_init(LataTimer *t, LataGic *gic, uint32_t irq_id,
+int lata_timer_init(LataTimer *t, LataGic *gic, uint32_t cpu, uint32_t irq_id,
                     uint64_t freq_hz)
 {
     if (t == NULL || gic == NULL || freq_hz == 0) {
@@ -16,6 +16,7 @@ int lata_timer_init(LataTimer *t, LataGic *gic, uint32_t irq_id,
     }
     memset(t, 0, sizeof(*t));
     t->gic = gic;
+    t->cpu = cpu;
     t->irq_id = irq_id;
     t->freq_hz = freq_hz;
     t->ctl = LATA_TIMER_CTL_IMASK; /* starts disabled and masked */
@@ -47,7 +48,7 @@ void lata_timer_evaluate(LataTimer *t)
     } else {
         t->ctl &= ~LATA_TIMER_CTL_ISTATUS;
     }
-    lata_gic_set_line(t->gic, t->irq_id, asserted);
+    lata_gic_set_line(t->gic, t->cpu, t->irq_id, asserted);
 }
 
 uint64_t lata_timer_read_cntpct(const LataTimer *t)

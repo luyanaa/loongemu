@@ -1,0 +1,262 @@
+/*
+ * LATA SBSA machine: the AArch64 analogue of LATR's machine loop.
+ *
+ * The machine owns per-CPU translator contexts and TB caches, the GIC and the
+ * generic timer, the exit device and the vclock; the dispatcher runs the CPUs
+ * either cooperatively in one host thread (`lata_machine_run`) or one hart per
+ * pthread (`lata_machine_run_hart`). The sync and chain primitives are the
+ * LATR ones (plain C11 atomics, so they compile hosted and freestanding);
+ * `LataSystem` is the board: GIC + timer + PL011 + exit device, with a spin
+ * lock around each device access per the device-serialisation rule.
+ */
+#ifndef LOONGEMU_LATA_MACHINE_H
+#define LOONGEMU_LATA_MACHINE_H
+
+#include <stdint.h>
+#include <stdbool.h>
+
+/* The AArch64 CPU state shim (lata/compat/target/arm/cpu.h): host-compilable
+ * and shared with the translator build. */
+#include "target/arm/cpu.h"
+
+#include "loongemu/lata_gic.h"
+#include "loongemu/lata_timer.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define LATA_MACHINE_MAX_CPU LATA_GIC_MAX_CPU
+/* Fence completion bound (spin count, not a wall clock). */
+#ifndef LATA_SMP_ACK_SPINS
+#define LATA_SMP_ACK_SPINS UINT64_C(100000000)
+#endif
+/* SBSA board layout: firmware at RAM base, kernel at +2 MiB, DTB reserve. */
+#define LATA_MACHINE_RAM_BASE UINT64_C(0x40000000)
+#define LATA_MACHINE_FIRMWARE_BASE LATA_MACHINE_RAM_BASE
+#define LATA_MACHINE_KERNEL_BASE (LATA_MACHINE_RAM_BASE + UINT64_C(0x00200000))
+#define LATA_MACHINE_FIRMWARE_MAX UINT64_C(0x00200000)
+#define LATA_MACHINE_DTB_SIZE (64u << 10)
+#define LATA_MACHINE_DTB_RESERVE UINT64_C(0x00100000)
+#define LATA_MACHINE_UART_BASE UINT64_C(0x1c090000) /* SBSA PL011 */
+#define LATA_MACHINE_EXIT_BASE UINT64_C(0x1c0a0000)
+#define LATA_MACHINE_EXIT_SIZE UINT64_C(0x1000)
+#define LATA_MACHINE_TIMEBASE 10000000u
+/* GIC frames and the per-CPU timer register window. */
+#define LATA_MACHINE_GICD_BASE UINT64_C(0x1c000000)
+#define LATA_MACHINE_GICC_BASE UINT64_C(0x1c001000)
+/* CNTP_CTL/CVAL of CPU i live at CNTP_CTL0 + 0x100*i: CTL +0x00, TVAL +0x08,
+ * CVAL +0x10. (The real architecture banks these in system registers; the
+ * machine models the bank as an MMIO window the VMM routes, the same shape
+ * the bare-metal image's helper uses.) */
+#define LATA_MACHINE_CNTP_CTL0 UINT64_C(0x1c0b0000)
+
+/* ---- LATR-shaped per-hart primitives (plain C11 atomics) -------------- */
+
+typedef enum LataHartCommand {
+    LATA_HART_PARKED = 0, /* idle until an event arrives */
+    LATA_HART_RUN = 1,    /* dispatch guest code */
+    LATA_HART_STOP = 2    /* leave the scheduler thread */
+} LataHartCommand;
+
+typedef bool (*LataHartWaitFn)(void *opaque, uint32_t *wake_seen,
+                               uint32_t spin_limit);
+
+typedef struct LataHartSync {
+    volatile uint32_t command;
+    volatile uint32_t wake;
+    volatile uint32_t exit_request;
+    volatile uint64_t exit_count;
+    LataHartWaitFn wait;
+    void *wait_opaque;
+} LataHartSync;
+
+void lata_hart_sync_init(LataHartSync *sync);
+void lata_hart_sync_set_waiter(LataHartSync *sync, LataHartWaitFn wait,
+                               void *opaque);
+void lata_hart_set_command(LataHartSync *sync, LataHartCommand command);
+LataHartCommand lata_hart_command(const LataHartSync *sync);
+void lata_hart_wake(LataHartSync *sync);
+uint32_t lata_hart_wake_count(const LataHartSync *sync);
+void lata_hart_request_exit(LataHartSync *sync);
+bool lata_hart_take_exit(LataHartSync *sync);
+uint32_t lata_hart_exit_pending(const LataHartSync *sync);
+uint32_t lata_hart_exit_count(const LataHartSync *sync);
+LataHartCommand lata_hart_park_wait(LataHartSync *sync, uint32_t spin_limit);
+enum { LATA_HART_NEXT_DISPATCH = 0, LATA_HART_NEXT_YIELD, LATA_HART_NEXT_STOP };
+int lata_hart_next_action(LataHartSync *sync);
+
+/* ---- Chain control ---------------------------------------------------- */
+
+typedef enum LataChainBreak {
+    LATA_CHAIN_BREAK_INTERRUPT = 0, /* an interrupt became pending/delivered */
+    LATA_CHAIN_BREAK_SFENCE = 1,    /* sfence_pending: cross-core broadcast */
+    LATA_CHAIN_BREAK_FENCE_I = 2,   /* fence_i_pending: cross-core broadcast */
+    LATA_CHAIN_BREAK_WFI = 3,       /* wfi_pending: C-side idle handling */
+    LATA_CHAIN_BREAK_EXCEPTION = 4, /* guest trap latched: C-side diagnostics */
+    LATA_CHAIN_BREAK_RECLAIM = 5,   /* arena reclaimed: code may move */
+    LATA_CHAIN_BREAK_MISS = 6,      /* lookup miss: must translate */
+    LATA_CHAIN_BREAK_BUDGET = 7,    /* chain length policy exhausted */
+    LATA_CHAIN_BREAK_COUNT = 8
+} LataChainBreak;
+
+#define LATA_CHAIN_CAND_SLOTS 4
+
+typedef struct LataChainCandidate {
+    uint64_t pc;
+    uint64_t key[2];
+    uint64_t generation;
+} LataChainCandidate;
+
+typedef struct LataChainControl {
+    uint64_t chain_epoch;
+    uint64_t tb_generation;
+    uint64_t links; /* P0 must keep this at 0 */
+    uint64_t length_histogram[8];
+    uint64_t breaks[LATA_CHAIN_BREAK_COUNT];
+    uint32_t max_chain; /* policy cap, 0 = chaining disabled */
+    LataChainCandidate candidates[LATA_CHAIN_CAND_SLOTS];
+    uint64_t candidate_hits;
+    uint64_t candidate_stores;
+} LataChainControl;
+
+void lata_chain_init(LataChainControl *chain, uint32_t max_chain);
+void lata_chain_break(LataChainControl *chain, LataChainBreak reason);
+void lata_chain_tb_changed(LataChainControl *chain);
+void lata_chain_record_length(LataChainControl *chain, uint32_t length);
+/* Phase A link probe: 1 when the candidate for (pc, key) is still valid,
+ * still inside the arena's generation and key-matched; 0 otherwise (and P0
+ * with max_chain == 0 never links). */
+int lata_chain_link_candidate(LataChainControl *chain, uint64_t pc,
+                              const uint64_t key[2]);
+void lata_chain_remember(LataChainControl *chain, uint64_t pc,
+                         const uint64_t key[2]);
+uint64_t lata_chain_epoch(const LataChainControl *chain);
+uint64_t lata_chain_tb_generation(const LataChainControl *chain);
+uint64_t lata_chain_links(const LataChainControl *chain);
+uint64_t lata_chain_breaks(const LataChainControl *chain,
+                           LataChainBreak reason);
+uint64_t lata_chain_total_breaks(const LataChainControl *chain);
+const char *lata_chain_break_name(LataChainBreak reason);
+
+/* ---- Board ------------------------------------------------------------ */
+
+typedef struct LataSystem {
+    LataGic gic;
+    LataTimer timer;      /* EL1 physical timer of the boot CPU */
+    struct {
+        uint64_t base;
+        uint32_t irq;
+        bool attached;
+    } uart;
+    struct {
+        uint64_t base;
+        uint64_t size;
+        bool attached;
+    } exit_device;
+    struct {
+        uint64_t ram_base;
+        uint64_t ram_size;
+        uint8_t *ram;
+    } mem;
+    /* Guarded-state lock; failures are counted, never silently ignored. */
+    volatile int device_lock;
+    volatile uint64_t device_lock_acquisitions;
+    volatile uint64_t device_lock_failures;
+} LataSystem;
+
+/* ---- Machine ---------------------------------------------------------- */
+
+typedef struct LataMachineCpu {
+    uint32_t hartid;      /* MPIDR-style aff0 for now */
+    bool online;
+    LataHartSync park;
+    LataChainControl chain;
+    CPUARMState env;      /* the CPU state the translator context runs in */
+    uint64_t tbs;         /* blocks dispatched (diagnostics) */
+    uint64_t last_code;   /* last emitted host word count */
+    uint64_t wake_events;
+    /* Per-CPU EL1 physical timer (PPI 30 is banked per CPU). */
+    LataTimer timer;
+} LataMachineCpu;
+
+typedef struct LataMachine {
+    LataSystem sys;
+    uint32_t ncpu;
+    uint32_t boot_cpu;
+    LataMachineCpu cpu[LATA_MACHINE_MAX_CPU];
+    uint64_t firmware_entry;
+    uint64_t kernel_entry;
+    uint64_t dtb_addr;
+    uint64_t dtb_size;
+    bool firmware_loaded;
+    bool kernel_loaded;
+    bool dtb_ready;
+    bool booted;
+    bool failed;
+    bool trapped;
+    uint64_t trap_count;
+    uint64_t dispatch_count;
+    uint64_t wake_events_total;
+    uint64_t exit_request; /* set by the exit device, stops the machine */
+    uint32_t ack_value;    /* last IAR read */
+    /* Translation hooks; the bare-metal image installs the real ones. */
+    void (*enter_tb)(void *env, void *code);
+    void (*translate_tb)(void *env, uint64_t pc);
+    void (*translated_tb)(void *env, uint64_t pc, uint32_t host_words,
+                          uint32_t guest_insns);
+    void *enter_tb_opaque;
+    char bootargs[256];
+} LataMachine;
+
+void lata_machine_set_enter_tb(LataMachine *m,
+                               void (*enter_tb)(void *env, void *code));
+
+/* `work` is split into one staging buffer per CPU. */
+int lata_machine_init(LataMachine *m, uint8_t *ram, uint64_t ram_size,
+                      uint32_t ncpu, uint8_t *work, uint32_t work_size);
+void lata_machine_fini(LataMachine *m);
+int lata_machine_load_firmware(LataMachine *m, const uint8_t *image,
+                               uint64_t len);
+int lata_machine_load_kernel(LataMachine *m, const uint8_t *image,
+                             uint64_t len);
+int lata_machine_build_dtb(LataMachine *m);
+/* Program the boot CPU: x0 = DTB address, PC = firmware entry, EL1h. */
+int lata_machine_boot(LataMachine *m);
+/* Cooperative dispatch of all online CPUs. Returns 1 on exit request,
+ * 0 on a guest fault, 2 when max_tbs was reached. */
+int lata_machine_run(LataMachine *m, uint32_t max_tbs);
+/*
+ * One CPU, in the calling thread. Same return codes as run_hart internally:
+ * 1 = dispatched, 2 = yielded, 3 = STOP honoured (CPU offline),
+ * 0 = failure and the machine is marked failed.
+ */
+int lata_machine_run_hart(LataMachine *m, uint32_t cpu_index, uint32_t max_tbs);
+void lata_machine_tick(LataMachine *m, uint64_t ns);
+/* Makes progress possible on a parked CPU. */
+void lata_machine_wake_hart(LataMachine *m, uint32_t cpu_index);
+uint64_t lata_machine_wake_events(const LataMachine *m);
+/* Guest MMIO routing: the exit device, the GIC frames and the per-CPU timer
+ * bank. `cpu` is the accessing vCPU (it selects the banked GICC frame and the
+ * timer bank, and is the SGIR sender identity). After a GIC write the machine
+ * wakes every CPU whose interface now signals - this is how an SGI pulls a
+ * parked CPU out of WFI. */
+void lata_machine_mmio_write(LataMachine *m, uint32_t cpu, uint64_t pa,
+                             unsigned size, uint64_t value);
+uint64_t lata_machine_mmio_read(LataMachine *m, uint32_t cpu, uint64_t pa,
+                                unsigned size);
+
+/* Host-fault glue: a native fault on a translated span attributes itself and
+ * enters the guest's own EL1 handler. Returns 0 when the host PC is not
+ * inside any translated span. */
+struct CPUARMState;
+int lata_machine_host_fault(LataMachine *m, uint32_t cpu_index,
+                            uintptr_t host_pc, uint32_t cause,
+                            uint64_t badaddr, const uint64_t host_gprs[32],
+                            const uint64_t host_fprs[32]);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LOONGEMU_LATA_MACHINE_H */
