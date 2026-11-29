@@ -350,10 +350,25 @@ void lata_machine_mmio_write(LataMachine *m, uint32_t cpu, uint64_t pa,
     }
     if (pa >= LATA_MACHINE_GICD_BASE &&
         pa < LATA_MACHINE_GICD_BASE + LATA_GICD_MMIO_SIZE) {
+        uint64_t off = pa - LATA_MACHINE_GICD_BASE;
+        unsigned lane = (unsigned)(off & 3u);
+
         sys_lock(sys);
-        lata_gic_distributor_write32(&sys->gic, cpu,
-                                     pa - LATA_MACHINE_GICD_BASE,
-                                     (uint32_t)value);
+        if (size < 4u) {
+            /* GICv2 byte/halfword access: patch only the addressed lanes of
+             * the aligned word register (RMW). */
+            uint32_t word = lata_gic_distributor_read32(
+                &sys->gic, cpu, off & ~3u);
+            uint32_t mask = size == 1u ? 0xffu : 0xffffu;
+            uint32_t shift = lane * 8u;
+
+            word = (word & ~(mask << shift)) |
+                   (((uint32_t)value & mask) << shift);
+            lata_gic_distributor_write32(&sys->gic, cpu, off & ~3u, word);
+        } else {
+            lata_gic_distributor_write32(&sys->gic, cpu, off,
+                                         (uint32_t)value);
+        }
         sys_unlock(sys);
         /* An SGI may have made another CPU runnable. */
         route_wakes(m);
@@ -362,9 +377,20 @@ void lata_machine_mmio_write(LataMachine *m, uint32_t cpu, uint64_t pa,
     if (pa >= LATA_MACHINE_GICC_BASE &&
         pa < LATA_MACHINE_GICC_BASE + LATA_GICC_MMIO_SIZE) {
         uint64_t off = pa - LATA_MACHINE_GICC_BASE;
+        unsigned lane = (unsigned)(off & 3u);
 
         sys_lock(sys);
-        lata_gic_cpu_write32(&sys->gic, cpu, off, (uint32_t)value);
+        if (size < 4u) {
+            uint32_t word = lata_gic_cpu_read32(&sys->gic, cpu, off & ~3u);
+            uint32_t mask = size == 1u ? 0xffu : 0xffffu;
+            uint32_t shift = lane * 8u;
+
+            word = (word & ~(mask << shift)) |
+                   (((uint32_t)value & mask) << shift);
+            lata_gic_cpu_write32(&sys->gic, cpu, off & ~3u, word);
+        } else {
+            lata_gic_cpu_write32(&sys->gic, cpu, off, (uint32_t)value);
+        }
         sys_unlock(sys);
         return;
     }
@@ -410,14 +436,30 @@ uint64_t lata_machine_mmio_read(LataMachine *m, uint32_t cpu, uint64_t pa,
     (void)size;
     if (pa >= LATA_MACHINE_GICD_BASE &&
         pa < LATA_MACHINE_GICD_BASE + LATA_GICD_MMIO_SIZE) {
-        return lata_gic_distributor_read32(&sys->gic, cpu,
-                                           pa - LATA_MACHINE_GICD_BASE);
+        uint64_t off = pa - LATA_MACHINE_GICD_BASE;
+        uint32_t word;
+
+        if (off >= 0xf00u) {
+            /* SGIR and the ID registers are word-only. */
+            return lata_gic_distributor_read32(&sys->gic, cpu, off);
+        }
+        sys_lock(sys);
+        word = lata_gic_distributor_read32(&sys->gic, cpu, off & ~3u);
+        sys_unlock(sys);
+        if (size == 1u) {
+            return (word >> ((off & 3u) * 8u)) & 0xffu;
+        }
+        if (size == 2u) {
+            return (word >> ((off & 3u) * 8u)) & 0xffffu;
+        }
+        return word;
     }
     if (pa >= LATA_MACHINE_GICC_BASE &&
         pa < LATA_MACHINE_GICC_BASE + LATA_GICC_MMIO_SIZE) {
         uint64_t off = pa - LATA_MACHINE_GICC_BASE;
+        uint32_t word;
 
-        if (off == 0x008u) { /* IAR: reading it IS the acknowledge */
+        if (off == LATA_GICC_IAR) { /* IAR: reading it IS the acknowledge */
             LataGicAck ack;
 
             sys_lock(sys);
@@ -426,7 +468,16 @@ uint64_t lata_machine_mmio_read(LataMachine *m, uint32_t cpu, uint64_t pa,
             m->ack_value = ack.irq;
             return ack.irq;
         }
-        return lata_gic_cpu_read32(&sys->gic, cpu, off);
+        sys_lock(sys);
+        word = lata_gic_cpu_read32(&sys->gic, cpu, off & ~3u);
+        sys_unlock(sys);
+        if (size == 1u) {
+            return (word >> ((off & 3u) * 8u)) & 0xffu;
+        }
+        if (size == 2u) {
+            return (word >> ((off & 3u) * 8u)) & 0xffffu;
+        }
+        return word;
     }
     if (pa >= LATA_MACHINE_CNTP_CTL0 &&
         pa < LATA_MACHINE_CNTP_CTL0 + 0x100u * LATA_MACHINE_MAX_CPU) {

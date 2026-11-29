@@ -72,9 +72,9 @@ static void scripted_enter_tb(void *envp, void *code)
     hart1_woke = 1;
     {
         uint64_t iar = lata_machine_mmio_read(&machine, 1,
-                                              GICC(&machine) + 0x008u, 4);
+                                              GICC(&machine) + LATA_GICC_IAR, 4);
         CHECK(iar == 0u, "hart 1 acks the SGI through the IAR");
-        lata_machine_mmio_write(&machine, 1, GICC(&machine) + 0x010u, 4, iar);
+        lata_machine_mmio_write(&machine, 1, GICC(&machine) + LATA_GICC_EOIR, 4, iar);
     }
     exit_value = 0x5555;
     lata_machine_mmio_write(&machine, 1, LATA_MACHINE_EXIT_BASE, 4, exit_value);

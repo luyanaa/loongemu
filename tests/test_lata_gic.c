@@ -105,10 +105,10 @@ int main(void)
     ack = lata_gic_acknowledge(&gic, 0);
     CHECK(ack.irq == 4, "the lower priority value is claimed first");
     CHECK(gic.cpu[0].running_prio == 2, "the running priority follows the claim");
-    CHECK(lata_gic_cpu_read32(&gic, 0, 0x00cu) == 2, "RPR reports it");
+    CHECK(lata_gic_cpu_read32(&gic, 0, LATA_GICC_RPR) == 2, "RPR reports it");
     drop_line(&gic, 4); /* the handler serviced the cause: the line drops */
     lata_gic_complete(&gic, 0, 4);
-    CHECK(lata_gic_cpu_read32(&gic, 0, 0x00cu) == 0xffu,
+    CHECK(lata_gic_cpu_read32(&gic, 0, LATA_GICC_RPR) == 0xffu,
           "completion restores the idle priority");
     ack = lata_gic_acknowledge(&gic, 0);
     CHECK(ack.irq == 9, "the next request follows after completion");
@@ -188,10 +188,43 @@ int main(void)
     lata_gic_set_line(&gic, 0, UART_SPI, 1);
     ack = lata_gic_acknowledge(&gic, 0);
     CHECK(ack.irq == UART_SPI, "EOIR prep: the uart claim");
-    lata_gic_cpu_write32(&gic, 0, 0x010u, UART_SPI); /* EOIR = complete */
+    lata_gic_cpu_write32(&gic, 0, LATA_GICC_EOIR, UART_SPI); /* EOIR = complete */
     CHECK(gic.cpu[0].running_prio == 0xffu, "EOIR completes the interrupt");
     drop_line(&gic, UART_SPI);
     CHECK(lata_gic_has_pending(&gic, 0) == 0, "final cleanup");
+
+    /* 3.2: ITARGETSR routes a SPI only to the CPUs its mask names. */
+    lata_gic_distributor_write32(&gic, 0, 0x800u + UART_SPI, 0x01u);
+    lata_gic_set_line(&gic, 0, UART_SPI, 1);
+    CHECK(lata_gic_has_pending(&gic, 0) == 1, "cpu 0 sees its own target");
+    CHECK(lata_gic_has_pending(&gic, 1) == 0, "cpu 1 does not");
+    CHECK(lata_gic_distributor_read32(&gic, 0, 0x800u + UART_SPI) == 0x01u,
+          "ITARGETSR reads back the mask");
+    drop_line(&gic, UART_SPI);
+
+    /* 3.2: GICC_PMR gates signalling by priority; BPR selects the group. */
+    gic.cpu[0].pmr = 4u;
+    gic.cpu[0].bpr = 0u;
+    lata_gic_set_line(&gic, 0, 4, 1);
+    lata_gic_distributor_write32(&gic, 0, isenabler_off(4), 1u << 4);
+    lata_gic_distributor_write32(&gic, 0, 0x400u + 4u, 4u); /* prio 4 == pmr */
+    CHECK(lata_gic_has_pending(&gic, 0) == 0,
+          "a priority equal to PMR does not signal (>= PMR is masked)");
+    lata_gic_distributor_write32(&gic, 0, 0x400u + 4u, 3u); /* prio 3 < pmr */
+    CHECK(lata_gic_has_pending(&gic, 0) == 1, "a higher priority signals");
+    lata_gic_distributor_write32(&gic, 0, 0x400u + 4u, 6u); /* prio 6 > pmr */
+    CHECK(lata_gic_has_pending(&gic, 0) == 0, "masked again");
+    ack = lata_gic_acknowledge(&gic, 0);
+    CHECK(ack.irq == LATA_GIC_SPURIOUS,
+          "PMR-gated requests are not acknowledged either");
+    gic.cpu[0].bpr = 1u; /* group = prio >> 2: a prio-4 irq sits at group 1 */
+    lata_gic_distributor_write32(&gic, 0, 0x400u + 4u, 4u);
+    gic.cpu[0].running_prio = 5u; /* running group = 5 >> 2 = 1 */
+    CHECK(lata_gic_has_pending(&gic, 0) == 0,
+          "the same group as the running interrupt does not pre-empt");
+    gic.cpu[0].running_prio = 0xffu; /* idle again */
+    drop_line(&gic, 4);
+    gic.cpu[0].pmr = 0xffu;
 
     printf("checks %d failures %d\n", checks, failures);
     return failures == 0 ? 0 : 1;

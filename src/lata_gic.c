@@ -28,8 +28,16 @@ int lata_gic_init(LataGic *gic, uint32_t num_irq, uint32_t num_cpu)
     memset(gic, 0, sizeof(*gic));
     gic->num_irq = num_irq;
     gic->num_cpu = num_cpu;
+    /* Reset target masks: every line targets CPU 0 (the GICv2 reset value
+     * leaves ITARGETSR zero, but this model's boards wire SPIs to CPU 0 by
+     * default so single-CPU guests see their interrupts). */
+    for (uint32_t irq = 0; irq < num_irq; irq++) {
+        gic->itargets[irq] = 0x01u;
+    }
     for (uint32_t cpu = 0; cpu < num_cpu; cpu++) {
         gic->cpu[cpu].running_prio = 0xffu; /* idle CPU interface */
+        gic->cpu[cpu].pmr = 0xffu;          /* accept all priorities */
+        gic->cpu[cpu].bpr = 0u;
     }
     return 1;
 }
@@ -67,36 +75,36 @@ void lata_gic_set_line(LataGic *gic, uint32_t cpu, uint32_t irq, int level)
     }
 }
 
+static uint8_t highest_active_prio(const LataGic *gic, uint32_t cpu);
+static int best_pending(const LataGic *gic, uint32_t cpu, uint32_t *out_irq);
+
 int lata_gic_has_pending(const LataGic *gic, uint32_t cpu)
 {
-    uint32_t word;
+    uint32_t irq;
 
     if (gic == NULL || !gic->enabled) {
         return 0;
     }
-    for (word = 0; word < LATA_GIC_IRQ_WORDS; word++) {
-        if ((gic->pending[word] & gic->enable[word] & ~gic->active[word]) != 0) {
-            return 1;
-        }
-    }
-    /* Banked half: this processor's own SGI/PPI bank. */
-    if (cpu < gic->num_cpu) {
-        if ((gic->cpu[cpu].pending_bank & gic->cpu[cpu].enable_bank &
-             ~gic->cpu[cpu].active_bank) != 0) {
-            return 1;
-        }
+    /* The same arbitration the acknowledge uses, so the "may this CPU take
+     * an IRQ" predicate and the claim can never disagree (PMR, ITARGETSR
+     * routing and the running pre-emption level all apply). */
+    if (best_pending(gic, cpu, &irq)) {
+        return 1;
     }
     return 0;
 }
 
 /* Best-pending scan: the lowest priority value wins; ties go to the lowest
  * IRQ id, and a banked SGI/PPI of the requesting CPU beats an equal-priority
- * SPI (the bank is scanned first). */
+ * SPI (the bank is scanned first). A SPI only surfaces on a CPU its
+ * ITARGETSR mask names, and a request only signals when its priority beats
+ * both the running pre-emption level and GICC_PMR. */
 static int best_pending(const LataGic *gic, uint32_t cpu, uint32_t *out_irq)
 {
     uint32_t best = LATA_GIC_SPURIOUS;
     uint32_t best_prio = 0x100u;
     uint32_t irq, word, bit;
+    const LataGicCpu *iface = &gic->cpu[cpu < gic->num_cpu ? cpu : 0];
 
     /* Banked ids first (0..31), then the shared distributor (32..). */
     if (cpu < gic->num_cpu) {
@@ -119,6 +127,9 @@ static int best_pending(const LataGic *gic, uint32_t cpu, uint32_t *out_irq)
         if (irq < 32u) {
             continue; /* already scanned the banked half above */
         }
+        if ((gic->itargets[irq] & (1u << cpu)) == 0) {
+            continue; /* routed to another processor */
+        }
         word = IRQ_WORD(irq);
         bit = PENDING_BIT(irq);
         if ((gic->pending[word] & gic->enable[word] & bit) == 0 ||
@@ -131,8 +142,18 @@ static int best_pending(const LataGic *gic, uint32_t cpu, uint32_t *out_irq)
             best_prio = gic->priority[irq];
         }
     }
-    if (best == LATA_GIC_SPURIOUS ||
-        best_prio > gic->cpu[cpu < gic->num_cpu ? cpu : 0].running_prio) {
+    if (best == LATA_GIC_SPURIOUS) {
+        return 0;
+    }
+    /* GICv2 signal rule: the request's priority must beat GICC_PMR, and it
+     * must pre-empt the running interrupt at group granularity. An idle
+     * interface (RPR = 0xff) accepts any real priority. */
+    if (best_prio >= iface->pmr) {
+        return 0;
+    }
+    if (iface->running_prio != 0xffu &&
+        (uint8_t)(best_prio >> (iface->bpr + 1u)) >=
+            (uint8_t)(iface->running_prio >> (iface->bpr + 1u))) {
         return 0;
     }
     *out_irq = best;
@@ -179,9 +200,6 @@ void lata_gic_complete(LataGic *gic, uint32_t cpu, uint32_t irq)
             return;
         }
         gic->cpu[cpu].active_bank &= ~bit;
-        if (gic->cpu[cpu].running_prio == gic->priority[irq]) {
-            gic->cpu[cpu].running_prio = 0xffu; /* back to idle */
-        }
         if (gic->cpu[cpu].level_bank & bit) {
             gic->cpu[cpu].pending_bank |= bit;
         }
@@ -190,13 +208,38 @@ void lata_gic_complete(LataGic *gic, uint32_t cpu, uint32_t irq)
             return;
         }
         gic->active[word] &= ~bit;
-        if (gic->cpu[0].running_prio == gic->priority[irq]) {
-            gic->cpu[0].running_prio = 0xffu;
-        }
         if (gic->level[word] & bit) {
             gic->pending[word] |= bit;
         }
     }
+    /* Active-CPU ownership: the completing interface's running priority
+     * becomes the highest priority still active on IT -- not a blind idle. */
+    gic->cpu[cpu].running_prio = highest_active_prio(gic, cpu);
+}
+
+/* The lowest priority value among the interrupts still active on `cpu`'s
+ * interface; 0xff when none (the idle RPR). */
+static uint8_t highest_active_prio(const LataGic *gic, uint32_t cpu)
+{
+    uint8_t best = 0xffu;
+    uint32_t irq;
+
+    if (cpu >= gic->num_cpu) {
+        return best;
+    }
+    for (irq = 0; irq < 32u && irq < gic->num_irq; irq++) {
+        if ((gic->cpu[cpu].active_bank & PENDING_BIT(irq)) != 0 &&
+            gic->priority[irq] < best) {
+            best = gic->priority[irq];
+        }
+    }
+    for (irq = 32u; irq < gic->num_irq; irq++) {
+        if ((gic->active[IRQ_WORD(irq)] & PENDING_BIT(irq)) != 0 &&
+            gic->priority[irq] < best) {
+            best = gic->priority[irq];
+        }
+    }
+    return best;
 }
 
 /* ---- GICD/GICC register decode ---------------------------------------
@@ -264,8 +307,18 @@ uint32_t lata_gic_distributor_read32(const LataGic *gic, uint32_t cpu,
         }
         return val;
     }
-    if (offset >= 0x800u && offset < 0x880u) { /* ITARGETSR: all CPU 0 */
-        return 0x01010101u;
+    if (offset >= 0x800u && offset < 0x880u) { /* ITARGETSR: byte per irq */
+        uint32_t base = (uint32_t)(offset - 0x800u);
+        for (uint32_t i = 0; i < 4u && base + i < gic->num_irq; i++) {
+            uint32_t irq = base + i;
+            if (irq < 32u) {
+                /* SGI/PPI: banked, reads as targeting the requester. */
+                val |= 0x01u << (8u * i);
+            } else {
+                val |= (uint32_t)gic->itargets[irq] << (8u * i);
+            }
+        }
+        return val;
     }
     return val;
 }
@@ -343,7 +396,19 @@ void lata_gic_distributor_write32(LataGic *gic, uint32_t cpu, uint64_t offset,
         }
         return;
     }
-    /* ITARGETSR and the rest are read-only or RES0 here. */
+    if (offset >= 0x800u && offset < 0x880u) { /* ITARGETSR: byte per irq */
+        uint32_t base = (uint32_t)(offset - 0x800u);
+        for (uint32_t i = 0; i < 4u && base + i < gic->num_irq; i++) {
+            uint32_t irq = base + i;
+            if (irq < 32u) {
+                continue; /* SGI/PPI targets are banked, not writable here */
+            }
+            gic->itargets[irq] = (uint8_t)((val >> (8u * i)) &
+                                           ((1u << gic->num_cpu) - 1u));
+        }
+        return;
+    }
+    /* The rest is read-only or RES0 here. */
 }
 
 uint32_t lata_gic_cpu_read32(const LataGic *gic, uint32_t cpu, uint64_t offset)
@@ -352,12 +417,24 @@ uint32_t lata_gic_cpu_read32(const LataGic *gic, uint32_t cpu, uint64_t offset)
         return 0;
     }
     switch (offset) {
-    case 0x000u: /* CTLR */
+    case LATA_GICC_CTLR:
         return gic->cpu[cpu].cpu_enabled;
-    case 0x004u: /* PMR */
-        return 0xffu;
-    case 0x00cu: /* RPR: running priority */
+    case LATA_GICC_PMR:
+        return gic->cpu[cpu].pmr;
+    case LATA_GICC_BPR:
+        return gic->cpu[cpu].bpr;
+    case LATA_GICC_RPR: /* RPR: running priority */
         return gic->cpu[cpu].running_prio;
+    case LATA_GICC_HPPIR: { /* highest pending, without claiming */
+        uint32_t irq;
+        LataGic gic_copy;
+
+        if (!best_pending(gic, cpu, &irq)) {
+            return LATA_GIC_SPURIOUS;
+        }
+        (void)gic_copy;
+        return irq;
+    }
     default:
         /* IAR/EOIR are wired to acknowledge/complete by the board. */
         break;
@@ -372,10 +449,16 @@ void lata_gic_cpu_write32(LataGic *gic, uint32_t cpu, uint64_t offset,
         return;
     }
     switch (offset) {
-    case 0x000u: /* CTLR */
+    case LATA_GICC_CTLR:
         gic->cpu[cpu].cpu_enabled = val & 1u;
         break;
-    case 0x010u: /* EOIR: the written value is the acked IRQ id */
+    case LATA_GICC_PMR:
+        gic->cpu[cpu].pmr = (uint8_t)(val & 0xffu);
+        break;
+    case LATA_GICC_BPR:
+        gic->cpu[cpu].bpr = (uint8_t)(val & 7u);
+        break;
+    case LATA_GICC_EOIR: /* the written value is the acked IRQ id */
         lata_gic_complete(gic, cpu, val & 0x3ffu);
         break;
     default:

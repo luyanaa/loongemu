@@ -37,6 +37,14 @@ extern "C" {
 /* Register frame sizes, for boards that map both regions. */
 #define LATA_GICD_MMIO_SIZE 0x1000u
 #define LATA_GICC_MMIO_SIZE 0x2000u
+/* GICC register offsets (architected GICv2 layout). */
+#define LATA_GICC_CTLR  0x000u
+#define LATA_GICC_PMR   0x004u
+#define LATA_GICC_BPR   0x008u
+#define LATA_GICC_IAR   0x00cu
+#define LATA_GICC_EOIR  0x010u
+#define LATA_GICC_RPR   0x014u
+#define LATA_GICC_HPPIR 0x018u
 
 /*
  * Per-CPU (banked) interface state. In GICv2 the SGI/PPI half of the
@@ -51,6 +59,8 @@ typedef struct LataGicCpu {
     uint32_t active_bank;  /* ids 0..31 being serviced */
     uint32_t cpu_enabled;  /* GICC_CTLR.Enable */
     uint8_t running_prio;  /* idle = 0xff */
+    uint8_t pmr;           /* GICC_PMR: signal only priorities < pmr */
+    uint8_t bpr;           /* GICC_BPR: binary point for pre-emption */
 } LataGicCpu;
 
 typedef struct LataGic {
@@ -62,6 +72,7 @@ typedef struct LataGic {
     uint32_t level[LATA_GIC_IRQ_WORDS];   /* current input level, ids 32.. */
     uint32_t active[LATA_GIC_IRQ_WORDS];  /* ids 32.. being serviced */
     uint8_t priority[LATA_GIC_MAX_IRQ];
+    uint8_t itargets[LATA_GIC_MAX_IRQ];   /* SPI target mask, one bit per CPU */
     LataGicCpu cpu[LATA_GIC_MAX_CPU];
 } LataGic;
 
