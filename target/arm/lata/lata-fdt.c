@@ -60,35 +60,70 @@ void lata_fdt_begin(LataFdt *fdt, uint8_t *buf, uint32_t cap)
     fdt->strings_off = cap >= 512u ? cap - 512u : 0u;
 }
 
+/* ---- /memreserve/: entries the guest must not place the kernel over ---- */
+
+int lata_fdt_add_memreserve(LataFdt *fdt, uint64_t addr, uint64_t size)
+{
+    if (fdt == NULL || fdt->memreserve_count >= LATA_FDT_MAX_MEMRESERVE) {
+        return 0;
+    }
+    fdt->memreserve[fdt->memreserve_count].addr = addr;
+    fdt->memreserve[fdt->memreserve_count].size = size;
+    fdt->memreserve_count++;
+    return 1;
+}
+
 bool lata_fdt_finish(LataFdt *fdt, uint32_t *size)
 {
-    /* The header: magic, totalsize, off_struct, off_strings, version,
-     * last_comp_version, boot_cpuid, size_strings. */
+    /* The header: magic, totalsize, off_struct, off_strings, off_memrsvmap,
+     * version, last_comp_version, boot_cpuid, size_strings. The memreserve
+     * list sits right after the header; the struct block follows it. */
+    uint32_t rsvmap_len = (fdt->memreserve_count + 1u) * 16u;
+    uint32_t struct_off = 40u + rsvmap_len;
+
     if (fdt->failed || fdt->buf == NULL) {
         return false;
     }
     put_be32(fdt->buf + 0, LATA_FDT_MAGIC);
-    put_be32(fdt->buf + 4, 40u); /* total size: header + struct + strings */
-    put_be32(fdt->buf + 8, 40u); /* struct block right after the header */
-    put_be32(fdt->buf + 12, 40u + fdt->struct_len);
+    put_be32(fdt->buf + 4, struct_off + fdt->struct_len + fdt->strings_len);
+    put_be32(fdt->buf + 8, struct_off); /* struct block */
+    put_be32(fdt->buf + 12, 40u);       /* memrsvmap right after the header */
     put_be32(fdt->buf + 16, LATA_FDT_VERSION);
     put_be32(fdt->buf + 20, LATA_FDT_LAST_COMP_VERSION);
     put_be32(fdt->buf + 24, fdt->boot_cpu);
     put_be32(fdt->buf + 28, fdt->strings_len);
-    /* struct block from 40 */
-    if (fdt->struct_off != 0) {
-        memmove(fdt->buf + 40, fdt->buf + fdt->struct_off, fdt->struct_len);
+    put_be32(fdt->buf + 32, rsvmap_len);
+    /* memreserve entries, then the (0,0) terminator. */
+    for (uint32_t i = 0; i < fdt->memreserve_count; i++) {
+        put_be32(fdt->buf + 40u + 16u * i,
+                 (uint32_t)(fdt->memreserve[i].addr >> 32));
+        put_be32(fdt->buf + 40u + 16u * i + 4,
+                 (uint32_t)fdt->memreserve[i].addr);
+        put_be32(fdt->buf + 40u + 16u * i + 8,
+                 (uint32_t)(fdt->memreserve[i].size >> 32));
+        put_be32(fdt->buf + 40u + 16u * i + 12,
+                 (uint32_t)fdt->memreserve[i].size);
     }
-    if (40u + fdt->struct_len + fdt->strings_len > fdt->cap) {
+    /* Terminator: addr = 0, size = 0. */
+    put_be32(fdt->buf + 40u + 16u * fdt->memreserve_count, 0);
+    put_be32(fdt->buf + 40u + 16u * fdt->memreserve_count + 4, 0);
+    put_be32(fdt->buf + 40u + 16u * fdt->memreserve_count + 8, 0);
+    put_be32(fdt->buf + 40u + 16u * fdt->memreserve_count + 12, 0);
+    /* struct block after the memrsvmap. */
+    if (fdt->struct_off != 0) {
+        memmove(fdt->buf + struct_off, fdt->buf + fdt->struct_off,
+                fdt->struct_len);
+    }
+    if (struct_off + fdt->struct_len + fdt->strings_len > fdt->cap) {
         fdt->failed = true;
         return false;
     }
-    memcpy(fdt->buf + 40u + fdt->struct_len, fdt->buf + fdt->strings_off,
-           fdt->strings_len);
-    put_be32(fdt->buf + 4, 40u + fdt->struct_len + fdt->strings_len);
+    memcpy(fdt->buf + struct_off + fdt->struct_len,
+           fdt->buf + fdt->strings_off, fdt->strings_len);
+    put_be32(fdt->buf + 4, struct_off + fdt->struct_len + fdt->strings_len);
     /* FDT_END token after the last END_NODE. */
     append_cell(fdt, LATA_FDT_END);
-    *size = 40u + fdt->struct_len + fdt->strings_len;
+    *size = struct_off + fdt->struct_len + fdt->strings_len;
     return !fdt->failed;
 }
 

@@ -306,18 +306,33 @@ static void scenario_cpu_on(void)
     /* Bring up CPU 1 through its release word. */
     CHECK(lata_machine_cpu_on(&machine, 1, entry) == 1,
           "cpu_on: the secondary comes online");
-    /* The release word in RAM now holds the entry address (big-endian). */
+    /* The release word in RAM now holds the entry address: 64-bit
+     * LITTLE-ENDIAN (the Linux spin-table contract). */
     {
         uint8_t *rel = machine.sys.mem.ram +
                        (lata_machine_release_addr(1) - LATA_MACHINE_RAM_BASE);
         uint64_t word = 0;
 
         for (unsigned i = 0; i < 8; i++) {
-            word = (word << 8) | rel[i];
+            word |= (uint64_t)rel[i] << (8u * i);
         }
         CHECK(word == entry, "cpu_on: the release word carries the entry");
     }
-    CHECK(machine.cpu[1].env.pc == entry, "cpu_on: the secondary's PC is set");
+    /* The secondary's PC points at its holding pen; the pen reads the
+     * release word and branches to the entry. */
+    CHECK(machine.cpu[1].env.pc == lata_machine_holding_pen_addr(1),
+          "cpu_on: the secondary starts in its holding pen");
+    {
+        /* The pen's baked mailbox is the release address, and the code ends
+         * with the wfe/retry loop; the branch target is the pen itself. */
+        uint8_t *pen = machine.sys.mem.ram +
+                       (lata_machine_holding_pen_addr(1) -
+                        LATA_MACHINE_RAM_BASE);
+        uint32_t insn0 = (uint32_t)pen[0] | ((uint32_t)pen[1] << 8) |
+                         ((uint32_t)pen[2] << 16) | ((uint32_t)pen[3] << 24);
+        CHECK((insn0 & 0xffe00000u) == 0xd2800000u,
+              "cpu_on: the pen is written (movz x1)");
+    }
     CHECK((machine.cpu[1].env.pstate & 0xfu) == 0x5u,
           "cpu_on: the secondary starts in EL1h");
     /* The DTB's cpu-release-addr for CPU 1 matches the release word. */

@@ -46,9 +46,18 @@ typedef struct LataFdt {
     uint32_t boot_cpu;      /* the boot CPU's phandle */
     uint32_t release_addr;  /* holding-pen release word per secondary */
     bool failed;
+    /* /memreserve/ entries: guest must not place the kernel over these. */
+    struct {
+        uint64_t addr;
+        uint64_t size;
+    } memreserve[4];
+    uint32_t memreserve_count;
 } LataFdt;
 
+#define LATA_FDT_MAX_MEMRESERVE 4
+
 void lata_fdt_begin(LataFdt *fdt, uint8_t *buf, uint32_t cap);
+int lata_fdt_add_memreserve(LataFdt *fdt, uint64_t addr, uint64_t size);
 bool lata_fdt_finish(LataFdt *fdt, uint32_t *size);
 
 void lata_fdt_begin_node(LataFdt *fdt, const char *name);

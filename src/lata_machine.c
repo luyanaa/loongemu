@@ -664,12 +664,75 @@ uint64_t lata_machine_release_addr(uint32_t cpu_index)
     return LATA_MACHINE_RELEASE_BASE + UINT64_C(8) * cpu_index;
 }
 
+uint64_t lata_machine_holding_pen_addr(uint32_t cpu_index)
+{
+    return LATA_MACHINE_HOLDING_PEN_BASE +
+           LATA_MACHINE_HOLDING_PEN_STRIDE * cpu_index;
+}
+
+/*
+ * The holding pen for CPU `cpu`, A64 machine code, position independent
+ * except for the mailbox address baked into x1:
+ *
+ *   movz  x1, #(mbox >>  0 & 0xffff)
+ *   movk  x1, #(mbox >> 16 & 0xffff), lsl 16
+ *   movk  x1, #(mbox >> 32 & 0xffff), lsl 32
+ *   movk  x1, #(mbox >> 48 & 0xffff), lsl 48
+ * loop:
+ *   ldr   x0, [x1]
+ *   cbz   x0, wfe            ; not released yet
+ *   dmb   ish                ; order the release read before the jump
+ *   br    x0
+ * wfe:
+ *   wfe                      ; sleep until an SEV
+ *   b     loop
+ */
+static void write_holding_pen(LataMachine *m, uint32_t cpu)
+{
+    uint64_t pen = lata_machine_holding_pen_addr(cpu);
+    uint64_t mbox = lata_machine_release_addr(cpu);
+    uint64_t off = pen - LATA_MACHINE_RAM_BASE;
+    uint32_t *code = (uint32_t *)(void *)(m->sys.mem.ram + off);
+    uint32_t lo = (uint32_t)(mbox & 0xffffu);
+    uint32_t m1 = (uint32_t)((mbox >> 16) & 0xffffu);
+    uint32_t m2 = (uint32_t)((mbox >> 32) & 0xffffu);
+    uint32_t m3 = (uint32_t)((mbox >> 48) & 0xffffu);
+
+    code[0] = 0xd2800001u | (lo << 5);            /* movz x1, lo */
+    code[1] = 0xf2a00001u | (m1 << 5);            /* movk x1, m1, lsl 16 */
+    code[2] = 0xf2c00001u | (m2 << 5);            /* movk x1, m2, lsl 32 */
+    code[3] = 0xf2e00001u | (m3 << 5);            /* movk x1, m3, lsl 48 */
+    code[4] = 0xf9400020u;                        /* ldr x0, [x1] */
+    code[5] = 0x34000060u;                        /* cbz x0, wfe (+12) */
+    code[6] = 0xd5033bbfu;                        /* dmb ish */
+    code[7] = 0xd61f0000u;                        /* br x0 */
+    code[8] = 0xd50f2050u;                        /* wfe */
+    code[9] = 0x17fffffbu;                        /* b loop (-0x14) */
+}
+
+/* SEV: the event every WFE in a parked hart's pen waits on. */
+void lata_machine_sev(LataMachine *m)
+{
+    uint32_t cpu;
+
+    if (m == NULL) {
+        return;
+    }
+    for (cpu = 0; cpu < m->ncpu; cpu++) {
+        lata_hart_wake(&m->cpu[cpu].park);
+    }
+    route_wakes(m);
+}
+
 /* Publish the spin-table entry for a secondary and bring it online. The
- * parked CPU (in the guest model) spins on the release word; the machine
- * models the spin by leaving the CPU PARKED until cpu_on. */
+ * secondary starts in its holding pen: cpu_on writes the release word
+ * (64-bit little-endian, per the Linux spin-table contract), points the
+ * CPU's PC at its pen and wakes it; the pen reads the entry and branches
+ * there. A PSCI CPU_ON would call exactly this path. */
 int lata_machine_cpu_on(LataMachine *m, uint32_t cpu_index, uint64_t entry)
 {
     LataMachineCpu *hart;
+    uint64_t off;
 
     if (m == NULL || cpu_index >= m->ncpu) {
         return 0;
@@ -678,27 +741,28 @@ int lata_machine_cpu_on(LataMachine *m, uint32_t cpu_index, uint64_t entry)
     if (hart->online) {
         return 0; /* already up: the SBSA contract returns DENIED */
     }
+    off = LATA_MACHINE_RELEASE_BASE - LATA_MACHINE_RAM_BASE +
+          UINT64_C(8) * cpu_index;
     if (m->sys.mem.ram == NULL ||
-        LATA_MACHINE_RELEASE_BASE - LATA_MACHINE_RAM_BASE +
-                UINT64_C(8) * cpu_index + 8u >
+        off + 8u > m->sys.mem.ram_size) {
+        return 0;
+    }
+    if (LATA_MACHINE_HOLDING_PEN_BASE - LATA_MACHINE_RAM_BASE +
+                LATA_MACHINE_HOLDING_PEN_STRIDE * cpu_index + 0x28u >
             m->sys.mem.ram_size) {
         return 0;
     }
-    /* Write the release word: the parked CPU jumps to `entry`. */
-    {
-        uint64_t off = LATA_MACHINE_RELEASE_BASE - LATA_MACHINE_RAM_BASE +
-                       UINT64_C(8) * cpu_index;
-        uint64_t value = entry;
-
-        for (unsigned i = 0; i < 8; i++) {
-            m->sys.mem.ram[off + i] =
-                (uint8_t)(value >> (8u * (7u - i))); /* big-endian word */
-        }
+    /* The release word is 64-bit little-endian in guest memory. */
+    for (unsigned i = 0; i < 8; i++) {
+        m->sys.mem.ram[off + i] = (uint8_t)(entry >> (8u * i));
     }
-    hart->env.pc = entry;
+    /* The secondary executes its holding pen; the pen jumps to `entry`. */
+    write_holding_pen(m, cpu_index);
+    hart->env.pc = lata_machine_holding_pen_addr(cpu_index);
     hart->env.pstate = 0x3c5u; /* EL1h, DAIF all masked (boot contract) */
     hart->online = true;
     lata_hart_set_command(&hart->park, LATA_HART_RUN);
+    lata_machine_sev(m); /* the release is an event for every parked pen */
     return 1;
 }
 
@@ -719,6 +783,13 @@ int lata_machine_build_dtb(LataMachine *m)
     buf = m->sys.mem.ram + LATA_MACHINE_DTB_RESERVE;
     lata_fdt_begin(&fdt, buf, LATA_MACHINE_DTB_SIZE);
     fdt.boot_cpu = m->boot_cpu;
+    /* The spin-table page (release words + holding pens) must survive
+     * whatever the guest places over low RAM. */
+    lata_fdt_add_memreserve(&fdt, LATA_MACHINE_SPIN_RESERVE,
+                            LATA_MACHINE_SPIN_RESERVE_SIZE);
+    lata_fdt_add_memreserve(&fdt, LATA_MACHINE_DTB_RESERVE,
+                            LATA_MACHINE_DTB_SIZE);
+    fdt.boot_cpu = m->boot_cpu;
 
     lata_fdt_begin_node(&fdt, "");
     lata_fdt_prop_str(&fdt, "compatible", "loongemu,sbsa-lata");
@@ -729,6 +800,7 @@ int lata_machine_build_dtb(LataMachine *m)
     lata_fdt_begin_node(&fdt, "cpus");
     lata_fdt_prop_u32(&fdt, "#address-cells", 1);
     lata_fdt_prop_u32(&fdt, "#size-cells", 0);
+    lata_fdt_prop_u32(&fdt, "#size-cells", 0);
     static const char *const cpu_node_names[LATA_MACHINE_MAX_CPU] = {
         "cpu@0", "cpu@1", "cpu@2", "cpu@3"
     };
@@ -737,6 +809,7 @@ int lata_machine_build_dtb(LataMachine *m)
 
         lata_fdt_begin_node(&fdt, cpu_node_names[cpu]);
         lata_fdt_prop_str(&fdt, "device_type", "cpu");
+        lata_fdt_prop_str(&fdt, "compatible", "arm,cortex-a53");
         lata_fdt_prop_u32(&fdt, "reg", cpu);
         lata_fdt_prop_str(&fdt, "enable-method", "spin-table");
         release_hi = (uint32_t)(lata_machine_release_addr(cpu) >> 32);
@@ -745,42 +818,110 @@ int lata_machine_build_dtb(LataMachine *m)
             uint32_t cells[2] = { release_hi, release_lo };
             lata_fdt_prop_cells(&fdt, "cpu-release-addr", cells, 2);
         }
+        if (cpu != m->boot_cpu) {
+            uint32_t pen_hi, pen_lo;
+
+            pen_hi = (uint32_t)(lata_machine_holding_pen_addr(cpu) >> 32);
+            pen_lo = (uint32_t)lata_machine_holding_pen_addr(cpu);
+            {
+                uint32_t cells[2] = { pen_hi, pen_lo };
+                /* Non-standard, but the VMM reads it: the pen entry point. */
+                lata_fdt_prop_cells(&fdt, "cpu-holding-pen", cells, 2);
+            }
+        }
         lata_fdt_end_node(&fdt);
     }
     lata_fdt_end_node(&fdt); /* cpus */
 
+    /* /memreserve/: the spin-table page and the DTB itself. */
+    lata_fdt_begin_node(&fdt, "reserved-memory");
+    lata_fdt_prop_u32(&fdt, "#address-cells", 2);
+    lata_fdt_prop_u32(&fdt, "#size-cells", 2);
+    lata_fdt_prop_u32(&fdt, "ranges", 0);
+    lata_fdt_begin_node(&fdt, "spin-table@80000000");
+    {
+        uint32_t reg[4] = {
+            (uint32_t)(LATA_MACHINE_SPIN_RESERVE >> 32),
+            (uint32_t)LATA_MACHINE_SPIN_RESERVE,
+            (uint32_t)(LATA_MACHINE_SPIN_RESERVE_SIZE >> 32),
+            (uint32_t)LATA_MACHINE_SPIN_RESERVE_SIZE
+        };
+        lata_fdt_prop_cells(&fdt, "reg", reg, 4);
+    }
+    lata_fdt_prop_str(&fdt, "no-map", "");
+    lata_fdt_end_node(&fdt);
+    lata_fdt_begin_node(&fdt, "dtb@80100000");
+    {
+        uint32_t reg[4] = {
+            0u, (uint32_t)LATA_MACHINE_DTB_RESERVE,
+            0u, LATA_MACHINE_DTB_SIZE
+        };
+        lata_fdt_prop_cells(&fdt, "reg", reg, 4);
+    }
+    lata_fdt_prop_str(&fdt, "no-map", "");
+    lata_fdt_end_node(&fdt);
+    lata_fdt_end_node(&fdt); /* reserved-memory */
+
     lata_fdt_begin_node(&fdt, "timer");
     lata_fdt_prop_str(&fdt, "compatible", "arm,armv8-timer");
+    /* GIC phandle 1; flags=1 (level), PPI numbers 13/14/11/10, type 4. */
+    {
+        uint32_t ints[12] = {
+            1u, 13u, 0xff04u, /* secure physical */
+            1u, 14u, 0xff04u, /* non-secure physical */
+            1u, 11u, 0xff04u, /* virtual */
+            1u, 10u, 0xff04u  /* hypervisor */
+        };
+        lata_fdt_prop_cells(&fdt, "interrupts", ints, 12);
+    }
+    lata_fdt_prop_u32(&fdt, "interrupt-parent", 1u);
     lata_fdt_end_node(&fdt);
 
     lata_fdt_begin_node(&fdt, "soc");
     lata_fdt_prop_u32(&fdt, "#address-cells", 2);
     lata_fdt_prop_u32(&fdt, "#size-cells", 2);
+    lata_fdt_prop_str(&fdt, "compatible", "simple-bus");
+    lata_fdt_prop_u32(&fdt, "ranges", 0); /* empty = identity */
 
     lata_fdt_begin_node(&fdt, "interrupt-controller@1c000000");
     lata_fdt_prop_str(&fdt, "compatible", "arm,gic-400");
     lata_fdt_prop_u32(&fdt, "#interrupt-cells", 3);
     lata_fdt_prop_str(&fdt, "interrupt-controller", "");
+    lata_fdt_prop_u32(&fdt, "phandle", 1u);
     {
-        uint32_t reg[4] = {
-            (uint32_t)(LATA_FDT_GICD_BASE >> 32), (uint32_t)LATA_FDT_GICD_BASE,
-            LATA_FDT_GICD_SIZE, 0
+        uint32_t reg[8] = {
+            0u, (uint32_t)LATA_FDT_GICD_BASE,
+            0u, LATA_FDT_GICD_SIZE,
+            0u, (uint32_t)LATA_FDT_GICC_BASE,
+            0u, LATA_FDT_GICC_SIZE
         };
-        lata_fdt_prop_cells(&fdt, "reg", reg, 4);
+        lata_fdt_prop_cells(&fdt, "reg", reg, 8);
     }
     lata_fdt_end_node(&fdt);
 
     lata_fdt_begin_node(&fdt, "uart@1c090000");
     lata_fdt_prop_str(&fdt, "compatible", "arm,sbsa-uart");
+    lata_fdt_prop_str(&fdt, "reg-shift", "2");
     {
         uint32_t reg[4] = {
-            (uint32_t)(LATA_FDT_UART_BASE >> 32), (uint32_t)LATA_FDT_UART_BASE,
-            LATA_FDT_UART_SIZE, 0
+            0u, (uint32_t)LATA_FDT_UART_BASE,
+            0u, LATA_FDT_UART_SIZE
         };
         lata_fdt_prop_cells(&fdt, "reg", reg, 4);
     }
+    /* SPI 33 is the UART's interrupt (id 32 + 1). */
+    {
+        uint32_t ints[3] = { 0u, 33u, 4u };
+        lata_fdt_prop_cells(&fdt, "interrupts", ints, 3);
+    }
+    lata_fdt_prop_u32(&fdt, "interrupt-parent", 1u);
     lata_fdt_end_node(&fdt);
     lata_fdt_end_node(&fdt); /* soc */
+
+    lata_fdt_begin_node(&fdt, "chosen");
+    lata_fdt_prop_str(&fdt, "stdout-path", "uart@1c090000");
+    lata_fdt_prop_str(&fdt, "bootargs", "console=ttyAMA0 earlycon=pl11,mmio32,0x1c090000");
+    lata_fdt_end_node(&fdt);
 
     lata_fdt_begin_node(&fdt, "memory@80000000");
     lata_fdt_prop_str(&fdt, "device_type", "memory");

@@ -57,8 +57,19 @@ extern "C" {
  * the bare-metal image's helper uses.) */
 #define LATA_MACHINE_CNTP_CTL0 UINT64_C(0x1c0b0000)
 /* Spin-table release words: one 8-byte-aligned word per CPU in low RAM. A
- * secondary spins on its word until it reads the entry address. */
+ * secondary spins on its word until it reads the entry address. The word is
+ * a 64-bit LITTLE-ENDIAN value (the Linux spin-table contract); the DTB
+ * cpu-release-addr property is big-endian, which is a different thing. */
 #define LATA_MACHINE_RELEASE_BASE (LATA_MACHINE_RAM_BASE + UINT64_C(0x300))
+/* The holding-pen code the machine writes for each secondary: it polls its
+ * release word, WFEs while it is zero, and branches to the entry it reads.
+ * One 64-byte slot per CPU, same reserved page as the release words. */
+#define LATA_MACHINE_HOLDING_PEN_BASE (LATA_MACHINE_RAM_BASE + UINT64_C(0x400))
+#define LATA_MACHINE_HOLDING_PEN_STRIDE UINT64_C(0x40)
+/* The reserved low-RAM page holding the release words and the pen (the guest
+ * must not place the kernel or initrd over it). */
+#define LATA_MACHINE_SPIN_RESERVE (LATA_MACHINE_RAM_BASE + UINT64_C(0x000))
+#define LATA_MACHINE_SPIN_RESERVE_SIZE UINT64_C(0x1000)
 
 /* ---- LATR-shaped per-hart primitives (plain C11 atomics) -------------- */
 
@@ -279,6 +290,13 @@ uint64_t lata_machine_wake_events(const LataMachine *m);
 int lata_machine_cpu_on(LataMachine *m, uint32_t cpu_index, uint64_t entry);
 /* The release word address of CPU i (what the DTB's cpu-release-addr says). */
 uint64_t lata_machine_release_addr(uint32_t cpu_index);
+/* The holding-pen entry the machine writes for CPU i (its reset PC while
+ * parked). The pen polls the release word, WFEs while it is zero, and
+ * branches to the entry it reads. */
+uint64_t lata_machine_holding_pen_addr(uint32_t cpu_index);
+/* SEV: wake every online-but-parked CPU (the event the guest's SEV
+ * instruction names; the translator lowers it to this hook). */
+void lata_machine_sev(LataMachine *m);
 /* Guest MMIO routing: the exit device, the GIC frames and the per-CPU timer
  * bank. `cpu` is the accessing vCPU (it selects the banked GICC frame and the
  * timer bank, and is the SGIR sender identity). After a GIC write the machine
