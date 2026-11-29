@@ -1,3 +1,4 @@
+
 /*
  *  AArch64 translation
  *
@@ -218,20 +219,21 @@ uint64_t vfp_expand_imm(int size, uint8_t imm8)
     return imm;
 }
 
+
 void lata_gen_exit_tb_ret_0(DisasContext *s)
 {
     IR2_OPND ir2_opnd_addr;
 
-    /* Must precede the offset computation: store emission shifts offsets. */
     lata_zcache_flush_for_exit();
     lata_emit_dirty_vreg_stores();
-
+    lata_regcache_flush();
+    /* The IR count before appending this B is its word offset from the TB base. */
     int64_t curr_ins_pos = (unsigned long)s->base->tb->tc.ptr +
                            (lsenv->tr_data->real_ir2_inst_num << 2);
     int64_t exit_offset = context_switch_native_to_bt_ret_0 - curr_ins_pos;
 
     ir2_opnd_build(&ir2_opnd_addr, IR2_OPND_IMM, exit_offset >> 2);
-    la_b(ir2_opnd_addr);
+    (la_b)(ir2_opnd_addr);
 }
 
 void lata_gen_a64_update_pc(DisasContext *s, target_long diff)
@@ -811,11 +813,13 @@ static void gen_goto_tb(DisasContext *s, int n, int64_t diff)
 
         if (host_dest)
         {
-            uint64_t curr_ins_pos = (unsigned long)tb->tc.ptr + (lsenv->tr_data->real_ir2_inst_num << 2);
+            lata_regcache_flush();
+            uint64_t curr_ins_pos = (unsigned long)tb->tc.ptr +
+                                    (lsenv->tr_data->real_ir2_inst_num << 2);
             uint64_t exit_offset = host_dest - curr_ins_pos;
 
             ir2_opnd_build(&ir2_opnd_addr, IR2_OPND_IMM, exit_offset >> 2);
-            la_b(ir2_opnd_addr);
+            (la_b)(ir2_opnd_addr);
             return;
         }
     }
@@ -836,13 +840,15 @@ static void gen_goto_tb(DisasContext *s, int n, int64_t diff)
         li_tb(a0_ir2_opnd, (uint64_t)tb | n);
     }
 
-    int64_t curr_ins_pos = (unsigned long)tb->tc.ptr + (lsenv->tr_data->real_ir2_inst_num << 2);
+    lata_regcache_flush();
+    int64_t curr_ins_pos = (unsigned long)tb->tc.ptr +
+                           (lsenv->tr_data->real_ir2_inst_num << 2);
     int64_t exit_offset = context_switch_native_to_bt - curr_ins_pos;
 
     ir2_opnd_build(&ir2_opnd_addr, IR2_OPND_IMM, exit_offset >> 2);
-    la_b(ir2_opnd_addr);
-}
+    (la_b)(ir2_opnd_addr);
 
+}
 /*
  * Software NZCV for hosts without LoongArch LBT.
  *

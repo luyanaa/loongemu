@@ -48,7 +48,12 @@ SECTIONS {
    * room to grow. NOLOAD: the guest kernel initializes its own memory.
    */
   .guest_ram 0x40000000 (NOLOAD) : { *(.guest_ram*) } :guestram
-.machine_ram 0x40000000 (NOLOAD) : { *(.machine_ram*) } :guestram
+  /* .machine_ram backs the LATA SBSA machine's guest RAM and must sit at the
+   * machine's advertised LATA_MACHINE_RAM_BASE. On the loongarch virt board
+   * that is 0x80000000 (real highmem DRAM); 0x40000000, where the MIPS
+   * loongson3-virt boots put their backing store above, is the PCIe MMIO
+   * aperture on loongarch — writes vanish and reads return 0xff. */
+  .machine_ram 0x80000000 (NOLOAD) : { *(.machine_ram*) } :guestram
   _guest_ram_end = .;
 }
 

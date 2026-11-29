@@ -446,15 +446,10 @@ void ir2_append(IR2_INST *ir2)
         t->first_ir2 = ir2;
     }
 
-    /*
-     * Count only nodes that become a machine word. The old test
-     * (`_opcode >= LISA_GR2SCR`) counted pseudo aliases too, so this counter
-     * ran ahead of what the assembler emitted. LATA's exit stubs read it to
-     * compute a branch offset, so being one word off turned every TB exit into
-     * a branch to an unrelated address.
-     */
-    if (ir2_opcode_emits_word(ir2->_opcode))
+    /* Count exactly what the assembler will emit, not enum ordering. */
+    if (ir2_opcode_emits_word(ir2->_opcode)) {
         t->real_ir2_inst_num++;
+    }
 }
 
 void ir2_remove(IR2_INST *ir2)

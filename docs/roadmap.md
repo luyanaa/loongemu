@@ -101,16 +101,52 @@ now exists, mirroring the LATR machine architecture:
   after a distributor write - this is what pulls a parked CPU out of WFI.
 - The IAR read performs the acknowledge (a first version cached the value and
   left SGIs latched forever - the timer scenario caught it).
-- Host bring-up: `make test-lata-machine` - 29 checks: two vCPUs boot (x0 =
+- Host bring-up: `make test-lata-machine` - 37 checks: two vCPUs boot (x0 =
   DTB, EL1h), hart 0 SGIs hart 1 out of the holding pen, hart 1 acks through
   the IAR, completes through EOIR and exits through the exit device; the same
   machine shape runs cooperatively and one pthread per CPU; per-CPU timers
   fire their banked PPI 30 and wake the owning CPU.
 
-Still open for "SBSA multi-core pulls up": the FDT writer (cpu nodes with
-spin-table enable-method, GIC/timer/UART nodes), the bare-metal two-vCPU
-image (real generated code per hart, LATR's `latr_smp_test.c` shape), and
-exclusive monitor + LSE atomics (P1).
+**SBSA multi-core pulls up - DONE (bare-metal, two harts).** The bare image
+`make lata-smp-run` boots the real machine with two vCPUs on QEMU's loongarch
+virt and drives both harts through the real translator pipeline
+(target_disasm -> tr_init -> tr_ir2_generate -> tr_ir2_assemble -> enter):
+hart 0 counts 8 and waits, hart 1 is released through the machine's
+spin-table `cpu_on`, counts 4 and publishes its done flag; the driver routes
+the guest's exit marker into the machine's exit device and `lata_machine_run`
+returns 1. Checks 7 failures 0 (`lata-smp: PASS`). What it took, recorded so
+it is not relearned:
+
+- The board's RAM base is 0x80000000, not 0x40000000: on QEMU's loongarch
+  virt, 0x40000000-0x7fffffff is the **PCIe MMIO aperture** (writes vanish,
+  reads return 0xff - the FDT builder hung in a strlen scan over 0xff
+  bytes); real DRAM is the highram alias 0x80000000-0xafffffff. The MIPS
+  loongson3-virt boards put guest RAM at 0x40000000, which is where the
+  shared `bare.lds` had `.machine_ram`. The lds now separates them:
+  `.guest_ram` stays at 0x40000000 for the MIPS boots, `.machine_ram` sits at
+  0x80000000 for LATA.
+- The enter/exit must be the LATA core's generated switch stubs
+  (`lata_gen_prologue`/`lata_gen_epilogue`), not hand jirl trampolines:
+  `arm_la_map` deliberately maps guest x0 onto host r1 = RA, so the TB exit
+  has to spill the guest GPRs to env and restore the native frame; the smoke
+  image's `jirl $zero, $ra` only ever worked because its fixtures never
+  wrote x0.
+- The guest's flat image carries a branch table (0x00 `b h0_entry`, 0x40
+  `b secondary_entry`) so the driver's fixed cpu_on offset cannot drift when
+  the harts' code grows - hart 1 once booted into the tail of hart 0's code
+  and spun on a self-branch.
+- `lata_machine_run` checks `exit_request` after each dispatch round before
+  the no-progress verdict: the round that stops the machine has both harts
+  returning "yielded", and without the re-order the stop reported rc=2.
+- Translated stores are identity-mapped in the bare image, so the guest
+  cannot reach the machine model's MMIO devices; the exit marker lives in
+  the shared page and the driver routes the machine's exit request at the
+  block boundary. Real MMIO routing from translated code is future work
+  (2.2 SMP).
+
+Still open on this line: exclusive monitor + LSE atomics (P1), and the FDT's
+shape once real devices route through MMIO (cpu-release-addr is already
+spin-table).
 
 Still open on this line: reusing LATR's arena implementation rather than the same
 policy written twice, owner-side safepoint integration with the machine's halt

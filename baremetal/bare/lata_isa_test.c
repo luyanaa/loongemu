@@ -246,23 +246,6 @@ uint32_t lata_guest_ldl(uint64_t addr)
     return *(const uint32_t *)(uintptr_t)addr;
 }
 
-void qsort(void *base, size_t n, size_t sz, int (*cmp)(const void *, const void *))
-{
-    uint8_t *a = base;
-    uint8_t tmp[64];
-    if (sz > sizeof(tmp)) { return; }
-    for (size_t i = 1; i < n; i++) {
-        for (size_t j = i; j > 0; j--) {
-            uint8_t *x = a + (j - 1) * sz, *y = a + j * sz;
-            if (cmp(x, y) <= 0) { break; }
-            for (size_t k = 0; k < sz; k++) { tmp[k] = x[k]; }
-            for (size_t k = 0; k < sz; k++) { x[k] = y[k]; }
-            for (size_t k = 0; k < sz; k++) { y[k] = tmp[k]; }
-        }
-    }
-
-}
-
 void kmain(void);
 __asm__(".text\n.globl _start\n_start:\n  pcalau12i $sp, %pc_hi20(kstack)\n  addi.d $sp, $sp, %pc_lo12(kstack)\n  lu12i.w $t0, 16\n"
         "  add.d $sp, $sp, $t0\n  bl kmain\n1:\n  b 1b\n");

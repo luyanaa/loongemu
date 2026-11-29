@@ -81,23 +81,11 @@ void ir2_append(IR2_INST *);
 void ir2_remove(IR2_INST *);
 
 /*
- * True when a node becomes one machine word.
- *
- * Three places need this answer and they used to disagree:
- *
- *   ir2_append()     counted `_opcode >= LISA_GR2SCR`, which includes LISA_DUP,
- *                    LISA_MOV64 and the other aliases that expand to something
- *                    else - so the counter drifted ahead of what was emitted;
- *   the assembler    skips LISA_LABEL and LISA_X86_INST by name;
- *   ir2-peephole     does the same, by name.
- *
- * `real_ir2_inst_num` is read by the LATA exit stubs to compute a branch
- * offset, so a one-word drift there turns every TB exit into a wild jump -
- * which is exactly the bug this predicate exists to make impossible.
+ * True when the opcode format has a real LoongArch encoding rather than a
+ * pseudo/alias entry. This is the single source for emitted-word accounting.
  */
 bool ir2_opcode_emits_word(IR2_OPCODE op);
 
-void ir2_remove(IR2_INST *);
 void ir2_insert_before(IR2_INST *ir2, IR2_INST *next);
 void ir2_insert_after(IR2_INST *ir2, IR2_INST *prev);
 IR2_INST *ir2_allocate(void);

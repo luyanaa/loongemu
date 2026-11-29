@@ -473,3 +473,40 @@ __attribute__((weak)) void exit(int code)
     for (;;) {
     }
 }
+
+/*
+ * qsort: insertion sort over byte copies.
+ *
+ * The only caller is the translator's translation-unit builder (tu.c:470), which
+ * sorts a handful of TranslationBlock pointers, so an O(n^2) sort on <=MAX_TB_IN_TU
+ * elements beats carrying a quicksort here. Elements wider than the scratch
+ * buffer still sort correctly through the slow byte-at-a-time path.
+ */
+void qsort(void *base, size_t n, size_t sz, int (*cmp)(const void *, const void *))
+{
+    uint8_t *a = (uint8_t *)base;
+    uint8_t tmp[64];
+
+    if (base == NULL || cmp == NULL || sz == 0 || sz > 4096) {
+        return;
+    }
+    for (size_t i = 1; i < n; i++) {
+        for (size_t j = i; j > 0; j--) {
+            uint8_t *x = a + (j - 1) * sz;
+            uint8_t *y = a + j * sz;
+
+            if (cmp(x, y) <= 0) {
+                break;
+            }
+            if (sz <= sizeof(tmp)) {
+                for (size_t k = 0; k < sz; k++) { tmp[k] = x[k]; }
+                for (size_t k = 0; k < sz; k++) { x[k] = y[k]; }
+                for (size_t k = 0; k < sz; k++) { y[k] = tmp[k]; }
+            } else {
+                for (size_t k = 0; k < sz; k++) {
+                    uint8_t t = x[k]; x[k] = y[k]; y[k] = t;
+                }
+            }
+        }
+    }
+}

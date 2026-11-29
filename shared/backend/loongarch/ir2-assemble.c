@@ -50,24 +50,17 @@ uint32 ir2_assemble(IR2_INST *ir2){
 }
 
 /*
- * One answer to "does this node become a machine word": the format table gives
- * every pseudo opcode (LABEL, X86_INST, DUP, MOV64 aliases, ...) an opcode
- * field of 0. Used by the counter in ir2_append(), by ir2_assemble() itself
- * and by the peephole's word accounting, so the three cannot drift.
- *
- * The drift mattered: `real_ir2_inst_num` is read by the LATA exit stubs to
- * compute a branch offset, and being one word short turned every TB exit into a
- * branch to an unrelated address.
+ * The generated format table maps pseudo/alias IR2 opcodes to opcode 0.
+ * Keep branch accounting tied to the same table used by the encoder.
  */
 bool ir2_opcode_emits_word(IR2_OPCODE op)
 {
-    if (op <= LISA_INVALID) {
+    if (op < LISA_INVALID ||
+        (size_t)(op - LISA_INVALID) >=
+            sizeof(lisa_format_table) / sizeof(lisa_format_table[0])) {
         return false;
     }
-    if ((size_t)(op - LISA_INVALID) * sizeof(lisa_format_table[0]) >=
-        sizeof(lisa_format_table)) {
-        return false;
-    }
+    /* LISA_ILL's -1 sentinel encodes as 0xffffffff and is still one word. */
     return lisa_format_table[op - LISA_INVALID].opcode != 0;
 }
 

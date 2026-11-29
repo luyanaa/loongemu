@@ -1538,6 +1538,17 @@ void label_dispose(void)
 
 int tr_ir2_assemble(const void *code_start_addr)
 {
+    LataAssembleResult result;
+
+    if (tr_ir2_assemble_bounded(code_start_addr, SIZE_MAX, &result) < 0) {
+        return -1;
+    }
+    return (int)result.words;
+}
+
+int tr_ir2_assemble_bounded(const void *code_start_addr, size_t capacity,
+                            LataAssembleResult *out)
+{
     if (lata_dump) {
         qemu_log("[LATA] Assemble IR2.\n");
     }
@@ -1545,15 +1556,46 @@ int tr_ir2_assemble(const void *code_start_addr)
     /* 1. assign temp register to physical register */
     /* now, temp register is physical register */
 
+    TRANSLATION_DATA *data = lsenv->tr_data;
+    TranslationBlock *tb = data->curr_tb;
+
+    /*
+     * Count what the list will emit before anything is mutated. Every IR2 node
+     * that is not a label or an x86 pseudo-instruction assembles to exactly one
+     * word (ir2_assemble returns one encoding), so the count is the size.
+     *
+     * Refusing here rather than mid-emission is what keeps the caller's arena
+     * safe: label_dispose() has not run, no label has been converted to an
+     * immediate, and the same TRANSLATION_DATA can be assembled elsewhere.
+     */
+    uint32_t needed = 0;
+    for (IR2_INST *p = data->first_ir2; p != NULL; p = ir2_next(p)) {
+        IR2_OPCODE op = ir2_opcode(p);
+
+        if (op != LISA_LABEL && op != LISA_X86_INST) {
+            needed++;
+        }
+    }
+    if (out != NULL) {
+        out->needed = needed;
+        out->words = 0;
+        out->guest_size = 0;
+    }
+    if (needed == 0) {
+        return -1;
+    }
+    if ((size_t)needed * sizeof(uint32_t) > capacity) {
+        return -1;
+    }
+
     /* 2. label dispose */
     label_dispose();
 
     /* 3. assemble */
-    TRANSLATION_DATA *data = lsenv->tr_data;
     IR2_INST *pir2 = data->first_ir2;
 
     void *code_addr = (void *) code_start_addr;
-    int code_nr = 0;
+    uint32_t code_nr = 0;
     /* C2: byte offset of each guest insn's span start; tb_insn_label ids mark
      * span boundaries among the emitted words. */
     uint32_t span_off[LATA_TB_MAP_SPANS + 1];
@@ -1584,21 +1626,35 @@ int tr_ir2_assemble(const void *code_start_addr)
         }
         pir2 = ir2_next(pir2);
     }
+    lsassertm(code_nr == needed, "assembled %u words, counted %u\n",
+              code_nr, needed);
 
-    /* C2: commit the staged spans into the insn map. */
-    lata_tb_insn_map_begin((void *)code_start_addr, (uint32_t)code_nr * 4);
-    for (int i = 0; i < data->tb_insn_count; i++) {
-        lata_tb_insn_map_add(data->tb_insn_pc[i], span_off[i],
-                             span_off[i + 1], 4,
-                             data->tb_insn_site[i], (uint32_t)i,
-                             data->tb_insn_binds[i], data->tb_insn_bind_cnt[i]);
+    /* C2: commit the staged spans into the insn map.
+     *
+     * Only guest TBs get a map. The context-switch trampolines are assembled
+     * through the same path with curr_tb == NULL and must not appear in the
+     * recovery list: they are not guest code, and a 22 KiB map each would be
+     * charged to a context that never resolves a fault inside them. */
+    if (tb != NULL) {
+        lata_tb_insn_map_begin((void *)code_start_addr, code_nr * 4);
+        for (int i = 0; i < data->tb_insn_count; i++) {
+            lata_tb_insn_map_add(data->tb_insn_pc[i], span_off[i],
+                                 span_off[i + 1], 4,
+                                 data->tb_insn_site[i], (uint32_t)i,
+                                 data->tb_insn_binds[i],
+                                 data->tb_insn_bind_cnt[i]);
+        }
     }
 
 #if defined(LOONGEMU_PERF) && LOONGEMU_PERF
-    TranslationBlock *tb = lsenv->tr_data->curr_tb;
     loongemu_perf_record_tb(code_nr, tb ? tb->icount : 0);
 #endif
-    return code_nr;
+    if (out != NULL) {
+        out->words = code_nr;
+        out->needed = needed;
+        out->guest_size = tb != NULL ? tb->size : 0;
+    }
+    return (int)code_nr;
 }
 
 static void emit_zero_z_upper(int rd);

@@ -222,6 +222,28 @@ void lata_fast_jmp_cache_init(CPUArchState *env, uint64_t start_code, uint64_t e
 void lata_fast_jmp_cache_add(CPUArchState *env, uint64_t guest_pc, uint64_t host_pc);
 
 int tr_ir2_assemble(const void *code_start_addr);
+
+/*
+ * Bounded assemble: refuse rather than write past `capacity` bytes.
+ *
+ * The dispatcher reserves a range of its arena before translating and needs the
+ * translator to honour it. Returning a word count is not enough on its own --
+ * `code_size` is what the arena advances by, and a translator that under-reports
+ * makes the *next* TB overlap this one -- so the count and the refusal both
+ * come from here.
+ *
+ * Returns the number of emitted words, or -1 when the IR2 list needs more than
+ * `capacity` allows. Nothing is written in that case and no label is resolved,
+ * so the same TRANSLATION_DATA can be retried somewhere else.
+ */
+typedef struct LataAssembleResult {
+    uint32_t words;       /* words emitted at code_start_addr */
+    uint32_t needed;      /* words the IR2 list wanted */
+    uint32_t guest_size;  /* guest bytes covered (TranslationBlock::size) */
+} LataAssembleResult;
+
+int tr_ir2_assemble_bounded(const void *code_start_addr, size_t capacity,
+                            LataAssembleResult *out);
 /* Debug aid: first instruction of the current TB's IR2 list. */
 struct IR2_INST *lata_first_ir2(void);
 

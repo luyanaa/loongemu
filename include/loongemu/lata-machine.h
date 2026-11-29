@@ -31,8 +31,13 @@ extern "C" {
 #ifndef LATA_SMP_ACK_SPINS
 #define LATA_SMP_ACK_SPINS UINT64_C(100000000)
 #endif
-/* SBSA board layout: firmware at RAM base, kernel at +2 MiB, DTB reserve. */
-#define LATA_MACHINE_RAM_BASE UINT64_C(0x40000000)
+/* SBSA board layout: firmware at RAM base, kernel at +2 MiB, DTB reserve.
+ * RAM base is 0x80000000 because that is where the LoongArch QEMU virt board
+ * puts real DRAM (highram alias 0x80000000-0xafffffff): 0x40000000, the MIPS
+ * loongson3-virt highmem base this project used before, is the PCIe MMIO
+ * aperture on the loongarch virt machine — writes there vanish and reads
+ * return 0xff. */
+#define LATA_MACHINE_RAM_BASE UINT64_C(0x80000000)
 #define LATA_MACHINE_FIRMWARE_BASE LATA_MACHINE_RAM_BASE
 #define LATA_MACHINE_KERNEL_BASE (LATA_MACHINE_RAM_BASE + UINT64_C(0x00200000))
 #define LATA_MACHINE_FIRMWARE_MAX UINT64_C(0x00200000)

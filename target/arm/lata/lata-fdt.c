@@ -123,14 +123,30 @@ static uint32_t string_offset(LataFdt *fdt, const char *name)
     return fdt->strings_len - len;
 }
 
+#define LATA_FDT_TRACE_UART ((volatile unsigned char *)0x1fe001e0)
+#ifdef LATA_MACHINE_TRACE
+/* Char-level trace for bare images: straight to the UART. */
+#define LATA_FDT_TRACE_UART ((volatile unsigned char *)0x1fe001e0)
+static void fdt_trace_c(const char *name)
+{
+    while (*name) {
+        *LATA_FDT_TRACE_UART = (unsigned char)*name++;
+    }
+    *LATA_FDT_TRACE_UART = '\r';
+    *LATA_FDT_TRACE_UART = '\n';
+}
+#else
+static void fdt_trace_c(const char *name) { (void)name; }
+#endif
+
 void lata_fdt_prop_cells(LataFdt *fdt, const char *name, const uint32_t *cells,
                          uint32_t count)
 {
     uint32_t off;
 
+    fdt_trace_c(name);
     lata_fdt_trace(name);
     off = string_offset(fdt, name);
-
     if (fdt->failed) {
         return;
     }

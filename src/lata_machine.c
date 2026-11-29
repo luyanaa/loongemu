@@ -709,7 +709,7 @@ int lata_machine_build_dtb(LataMachine *m)
     lata_fdt_end_node(&fdt);
     lata_fdt_end_node(&fdt); /* soc */
 
-    lata_fdt_begin_node(&fdt, "memory@40000000");
+    lata_fdt_begin_node(&fdt, "memory@80000000");
     lata_fdt_prop_str(&fdt, "device_type", "memory");
     {
         uint32_t reg[4] = {
@@ -820,6 +820,13 @@ int lata_machine_run(LataMachine *m, uint32_t max_tbs)
                 dispatched++;
                 progressed = 1;
             }
+        }
+        /* The exit request may have been routed during this round's last
+         * dispatch; honour it before the no-progress verdict, or the round
+         * that stops the machine reports "budget/nothing runnable" (rc=2)
+         * instead of the exit (rc=1). */
+        if (m->exit_request != 0) {
+            break;
         }
         if (!progressed) {
             return 2; /* nothing runnable and no exit: the loop is done */
