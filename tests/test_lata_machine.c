@@ -263,7 +263,14 @@ static void scenario_dtb(void)
     CHECK(machine.dtb_ready == 1, "dtb: built");
     CHECK(machine.dtb_addr == LATA_MACHINE_RAM_BASE + LATA_MACHINE_DTB_RESERVE,
           "dtb: address reserved above the firmware");
-    CHECK(machine.dtb_size == LATA_MACHINE_DTB_SIZE, "dtb: size reserved");
+    CHECK(machine.dtb_size > 0 && machine.dtb_size <= LATA_MACHINE_DTB_SIZE,
+          "dtb: size fits the reservation");
+    /* The FDT magic at the DTB address proves a real tree was written. */
+    CHECK(machine.sys.mem.ram[LATA_MACHINE_DTB_RESERVE] == 0xd0 &&
+              machine.sys.mem.ram[LATA_MACHINE_DTB_RESERVE + 1] == 0x0d &&
+              machine.sys.mem.ram[LATA_MACHINE_DTB_RESERVE + 2] == 0xfe &&
+              machine.sys.mem.ram[LATA_MACHINE_DTB_RESERVE + 3] == 0xed,
+          "dtb: FDT_MAGIC written into RAM");
     /* The SBSA boot protocol: x0 = DTB, x1..x3 = 0. */
     CHECK(machine.cpu[0].env.xregs[0] == machine.dtb_addr,
           "boot: x0 carries the DTB address");
@@ -274,11 +281,48 @@ static void scenario_dtb(void)
           "boot: the boot CPU starts in EL1h");
 }
 
+/* --- spin-table cpu_on: the SBSA multi-core bring-up contract ---------- */
+
+static void scenario_cpu_on(void)
+{
+    uint64_t entry = LATA_MACHINE_FIRMWARE_BASE + 0x40u;
+
+    reset_scenario();
+    /* The boot CPU is online; CPU 1 waits in the holding pen. */
+    CHECK(machine.cpu[0].online == 1 && machine.cpu[1].online == 0,
+          "cpu_on: only the boot CPU is online at boot");
+    /* Bringing up an already-online CPU is refused. */
+    CHECK(lata_machine_cpu_on(&machine, 0, entry) == 0,
+          "cpu_on: an online CPU is refused");
+    /* Bring up CPU 1 through its release word. */
+    CHECK(lata_machine_cpu_on(&machine, 1, entry) == 1,
+          "cpu_on: the secondary comes online");
+    /* The release word in RAM now holds the entry address (big-endian). */
+    {
+        uint8_t *rel = machine.sys.mem.ram +
+                       (lata_machine_release_addr(1) - LATA_MACHINE_RAM_BASE);
+        uint64_t word = 0;
+
+        for (unsigned i = 0; i < 8; i++) {
+            word = (word << 8) | rel[i];
+        }
+        CHECK(word == entry, "cpu_on: the release word carries the entry");
+    }
+    CHECK(machine.cpu[1].env.pc == entry, "cpu_on: the secondary's PC is set");
+    CHECK((machine.cpu[1].env.pstate & 0xfu) == 0x5u,
+          "cpu_on: the secondary starts in EL1h");
+    /* The DTB's cpu-release-addr for CPU 1 matches the release word. */
+    CHECK(lata_machine_release_addr(1) ==
+              LATA_MACHINE_RAM_BASE + UINT64_C(0x308),
+          "cpu_on: release addresses are 8 bytes apart");
+}
+
 int main(void)
 {
     CHECK(setup_machine() == 1, "machine: init, firmware, dtb, boot");
     CHECK(machine.ncpu == 2 && machine.booted, "machine: two CPUs booted");
     scenario_dtb();
+    scenario_cpu_on();
     scenario_cooperative();
     scenario_threaded();
     scenario_timer();

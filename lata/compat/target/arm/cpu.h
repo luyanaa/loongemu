@@ -1,9 +1,12 @@
 #ifndef LATA_TARGET_ARM_CPU_H
 #define LATA_TARGET_ARM_CPU_H
-/* Host build: no QEMU osdep; the compat shim only needs stdint. */
+/* Host build: no QEMU osdep; the compat shim needs the subset osdep.h used
+ * to provide (stdint/stdbool/stddef plus the C string/memory routines that
+ * consumers relied on transitively). */
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <string.h>
 #include "cpu.h"
 
 typedef struct ARMCPRegInfo ARMCPRegInfo;

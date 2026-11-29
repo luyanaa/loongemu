@@ -50,6 +50,9 @@ extern "C" {
  * machine models the bank as an MMIO window the VMM routes, the same shape
  * the bare-metal image's helper uses.) */
 #define LATA_MACHINE_CNTP_CTL0 UINT64_C(0x1c0b0000)
+/* Spin-table release words: one 8-byte-aligned word per CPU in low RAM. A
+ * secondary spins on its word until it reads the entry address. */
+#define LATA_MACHINE_RELEASE_BASE (LATA_MACHINE_RAM_BASE + UINT64_C(0x300))
 
 /* ---- LATR-shaped per-hart primitives (plain C11 atomics) -------------- */
 
@@ -236,6 +239,15 @@ void lata_machine_tick(LataMachine *m, uint64_t ns);
 /* Makes progress possible on a parked CPU. */
 void lata_machine_wake_hart(LataMachine *m, uint32_t cpu_index);
 uint64_t lata_machine_wake_events(const LataMachine *m);
+/*
+ * The spin-table cpu-on primitive: park `cpu_index` on its release word
+ * (already spinning in the guest model) and publish the entry address. The
+ * CPU comes online and dispatches from `entry`. Returns 0 on bad arguments
+ * or an already-online CPU.
+ */
+int lata_machine_cpu_on(LataMachine *m, uint32_t cpu_index, uint64_t entry);
+/* The release word address of CPU i (what the DTB's cpu-release-addr says). */
+uint64_t lata_machine_release_addr(uint32_t cpu_index);
 /* Guest MMIO routing: the exit device, the GIC frames and the per-CPU timer
  * bank. `cpu` is the accessing vCPU (it selects the banked GICC frame and the
  * timer bank, and is the SGIR sender identity). After a GIC write the machine

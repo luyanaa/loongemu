@@ -1,0 +1,162 @@
+/* LATA SBSA device-tree writer. See lata-fdt.h. */
+#include <string.h>
+
+#include "include/lata-fdt.h"
+
+static void put_be32(uint8_t *p, uint32_t value)
+{
+    p[0] = (uint8_t)(value >> 24);
+    p[1] = (uint8_t)(value >> 16);
+    p[2] = (uint8_t)(value >> 8);
+    p[3] = (uint8_t)value;
+}
+
+static uint32_t align4(uint32_t value)
+{
+    return (value + 3u) & ~3u;
+}
+
+static bool reserve(LataFdt *fdt, uint32_t bytes)
+{
+    if (fdt->failed || fdt->struct_off + fdt->struct_len + bytes > fdt->cap) {
+        fdt->failed = true;
+        return false;
+    }
+    return true;
+}
+
+static void append_bytes(LataFdt *fdt, const void *data, uint32_t len)
+{
+    if (!reserve(fdt, align4(len))) {
+        return;
+    }
+    memcpy(fdt->buf + fdt->struct_off + fdt->struct_len, data, len);
+    if (len & 3u) {
+        memset(fdt->buf + fdt->struct_off + fdt->struct_len + len, 0,
+               4u - (len & 3u));
+    }
+    fdt->struct_len += align4(len);
+}
+
+static void append_cell(LataFdt *fdt, uint32_t value)
+{
+    uint8_t cell[4];
+
+    put_be32(cell, value);
+    append_bytes(fdt, cell, sizeof(cell));
+}
+
+void lata_fdt_begin(LataFdt *fdt, uint8_t *buf, uint32_t cap)
+{
+    memset(fdt, 0, sizeof(*fdt));
+    fdt->buf = buf;
+    fdt->cap = cap;
+    /* The strings block grows forward from the top of the buffer; the
+     * struct block grows from just after the header and the two must not
+     * meet (reserve() checks the struct side, string_offset the strings). */
+    fdt->strings_off = cap >= 512u ? cap - 512u : 0u;
+}
+
+bool lata_fdt_finish(LataFdt *fdt, uint32_t *size)
+{
+    /* The header: magic, totalsize, off_struct, off_strings, version,
+     * last_comp_version, boot_cpuid, size_strings. */
+    if (fdt->failed || fdt->buf == NULL) {
+        return false;
+    }
+    put_be32(fdt->buf + 0, LATA_FDT_MAGIC);
+    put_be32(fdt->buf + 4, 40u); /* total size: header + struct + strings */
+    put_be32(fdt->buf + 8, 40u); /* struct block right after the header */
+    put_be32(fdt->buf + 12, 40u + fdt->struct_len);
+    put_be32(fdt->buf + 16, LATA_FDT_VERSION);
+    put_be32(fdt->buf + 20, LATA_FDT_LAST_COMP_VERSION);
+    put_be32(fdt->buf + 24, fdt->boot_cpu);
+    put_be32(fdt->buf + 28, fdt->strings_len);
+    /* struct block from 40 */
+    if (fdt->struct_off != 0) {
+        memmove(fdt->buf + 40, fdt->buf + fdt->struct_off, fdt->struct_len);
+    }
+    if (40u + fdt->struct_len + fdt->strings_len > fdt->cap) {
+        fdt->failed = true;
+        return false;
+    }
+    memcpy(fdt->buf + 40u + fdt->struct_len, fdt->buf + fdt->strings_off,
+           fdt->strings_len);
+    put_be32(fdt->buf + 4, 40u + fdt->struct_len + fdt->strings_len);
+    /* FDT_END token after the last END_NODE. */
+    append_cell(fdt, LATA_FDT_END);
+    *size = 40u + fdt->struct_len + fdt->strings_len;
+    return !fdt->failed;
+}
+
+void lata_fdt_begin_node(LataFdt *fdt, const char *name)
+{
+    append_cell(fdt, LATA_FDT_BEGIN_NODE);
+    append_bytes(fdt, name, (uint32_t)strlen(name) + 1u);
+}
+
+void lata_fdt_end_node(LataFdt *fdt)
+{
+    append_cell(fdt, LATA_FDT_END_NODE);
+}
+
+static uint32_t string_offset(LataFdt *fdt, const char *name)
+{
+    uint32_t len = (uint32_t)strlen(name) + 1u;
+
+    for (uint32_t i = 0; i < fdt->strings_len; i++) {
+        if (strcmp((const char *)fdt->buf + fdt->strings_off + i, name) == 0) {
+            return i;
+        }
+        i += (uint32_t)strlen((const char *)fdt->buf + fdt->strings_off + i);
+    }
+    if (fdt->strings_off + fdt->strings_len + len > fdt->cap) {
+        fdt->failed = true;
+        return 0;
+    }
+    memcpy(fdt->buf + fdt->strings_off + fdt->strings_len, name, len);
+    fdt->strings_len += len;
+    return fdt->strings_len - len;
+}
+
+void lata_fdt_prop_cells(LataFdt *fdt, const char *name, const uint32_t *cells,
+                         uint32_t count)
+{
+    uint32_t off = string_offset(fdt, name);
+
+    if (fdt->failed) {
+        return;
+    }
+    append_cell(fdt, LATA_FDT_PROP);
+    append_cell(fdt, count * 4u);
+    append_cell(fdt, off);
+    for (uint32_t i = 0; i < count; i++) {
+        append_cell(fdt, cells[i]);
+    }
+}
+
+void lata_fdt_prop_u32(LataFdt *fdt, const char *name, uint32_t value)
+{
+    lata_fdt_prop_cells(fdt, name, &value, 1);
+}
+
+void lata_fdt_prop_u64(LataFdt *fdt, const char *name, uint64_t value)
+{
+    uint32_t cells[2] = { (uint32_t)(value >> 32), (uint32_t)value };
+
+    lata_fdt_prop_cells(fdt, name, cells, 2);
+}
+
+void lata_fdt_prop_str(LataFdt *fdt, const char *name, const char *value)
+{
+    uint32_t off = string_offset(fdt, name);
+    uint32_t len = (uint32_t)strlen(value) + 1u;
+
+    if (fdt->failed) {
+        return;
+    }
+    append_cell(fdt, LATA_FDT_PROP);
+    append_cell(fdt, len);
+    append_cell(fdt, off);
+    append_bytes(fdt, value, len);
+}

@@ -1,6 +1,9 @@
+#include <stdio.h>
 #include <string.h>
 
 #include "loongemu/lata-machine.h"
+
+#include "../target/arm/lata/include/lata-fdt.h"
 
 /* ---- Hart sync (plain C11 atomics, hosted and freestanding) ---------- */
 
@@ -510,7 +513,9 @@ int lata_machine_init(LataMachine *m, uint8_t *ram, uint64_t ram_size,
                             LATA_MACHINE_TIMEBASE) == 1) {
             online++;
         }
-        hart->online = true; /* every brought-up CPU dispatches */
+        /* SBSA: only the boot CPU starts online; secondaries wait in the
+         * holding pen until lata_machine_cpu_on() releases them. */
+        hart->online = cpu == 0;
     }
     if (online != ncpu) {
         return 0; /* a CPU without a timer cannot bring up */
@@ -582,17 +587,147 @@ int lata_machine_load_kernel(LataMachine *m, const uint8_t *image, uint64_t len)
     return 1;
 }
 
-int lata_machine_build_dtb(LataMachine *m)
+uint64_t lata_machine_release_addr(uint32_t cpu_index)
 {
-    if (m == NULL) {
+    return LATA_MACHINE_RELEASE_BASE + UINT64_C(8) * cpu_index;
+}
+
+/* Publish the spin-table entry for a secondary and bring it online. The
+ * parked CPU (in the guest model) spins on the release word; the machine
+ * models the spin by leaving the CPU PARKED until cpu_on. */
+int lata_machine_cpu_on(LataMachine *m, uint32_t cpu_index, uint64_t entry)
+{
+    LataMachineCpu *hart;
+
+    if (m == NULL || cpu_index >= m->ncpu) {
         return 0;
     }
-    /* The SBSA description: one cpu node per online CPU (enable-method
-     * "spin-table", release address = the per-CPU park word), the GIC, the
-     * timer and the PL011. The FDT writer is the next increment; this
-     * records readiness so the boot gate does not re-generate it. */
+    hart = &m->cpu[cpu_index];
+    if (hart->online) {
+        return 0; /* already up: the SBSA contract returns DENIED */
+    }
+    if (m->sys.mem.ram == NULL ||
+        LATA_MACHINE_RELEASE_BASE - LATA_MACHINE_RAM_BASE +
+                UINT64_C(8) * cpu_index + 8u >
+            m->sys.mem.ram_size) {
+        return 0;
+    }
+    /* Write the release word: the parked CPU jumps to `entry`. */
+    {
+        uint64_t off = LATA_MACHINE_RELEASE_BASE - LATA_MACHINE_RAM_BASE +
+                       UINT64_C(8) * cpu_index;
+        uint64_t value = entry;
+
+        for (unsigned i = 0; i < 8; i++) {
+            m->sys.mem.ram[off + i] =
+                (uint8_t)(value >> (8u * (7u - i))); /* big-endian word */
+        }
+    }
+    hart->env.pc = entry;
+    hart->env.pstate = 0x5u; /* EL1h, DAIF masked */
+    hart->online = true;
+    lata_hart_set_command(&hart->park, LATA_HART_RUN);
+    return 1;
+}
+
+int lata_machine_build_dtb(LataMachine *m)
+{
+    LataFdt fdt;
+    uint8_t *buf;
+    uint32_t size = 0;
+    uint32_t cpu;
+
+    if (m == NULL || m->sys.mem.ram == NULL) {
+        return 0;
+    }
+    if (LATA_MACHINE_DTB_RESERVE + LATA_MACHINE_DTB_SIZE >
+        m->sys.mem.ram_size) {
+        return 0;
+    }
+    buf = m->sys.mem.ram + LATA_MACHINE_DTB_RESERVE;
+    lata_fdt_begin(&fdt, buf, LATA_MACHINE_DTB_SIZE);
+    fdt.boot_cpu = m->boot_cpu;
+
+    lata_fdt_begin_node(&fdt, "");
+    lata_fdt_prop_str(&fdt, "compatible", "loongemu,sbsa-lata");
+    lata_fdt_prop_str(&fdt, "model", "LoongEMU LATA SBSA machine");
+    lata_fdt_prop_u32(&fdt, "#address-cells", 2);
+    lata_fdt_prop_u32(&fdt, "#size-cells", 2);
+
+    lata_fdt_begin_node(&fdt, "cpus");
+    lata_fdt_prop_u32(&fdt, "#address-cells", 1);
+    lata_fdt_prop_u32(&fdt, "#size-cells", 0);
+    for (cpu = 0; cpu < m->ncpu; cpu++) {
+        char name[16];
+        uint32_t release_hi, release_lo;
+
+        snprintf(name, sizeof(name), "cpu@%u", cpu);
+        lata_fdt_begin_node(&fdt, name);
+        lata_fdt_prop_str(&fdt, "device_type", "cpu");
+        lata_fdt_prop_u32(&fdt, "reg", cpu);
+        lata_fdt_prop_str(&fdt, "enable-method", "spin-table");
+        release_hi = (uint32_t)(lata_machine_release_addr(cpu) >> 32);
+        release_lo = (uint32_t)lata_machine_release_addr(cpu);
+        {
+            uint32_t cells[2] = { release_hi, release_lo };
+            lata_fdt_prop_cells(&fdt, "cpu-release-addr", cells, 2);
+        }
+        lata_fdt_end_node(&fdt);
+    }
+    lata_fdt_end_node(&fdt); /* cpus */
+
+    lata_fdt_begin_node(&fdt, "timer");
+    lata_fdt_prop_str(&fdt, "compatible", "arm,armv8-timer");
+    lata_fdt_end_node(&fdt);
+
+    lata_fdt_begin_node(&fdt, "soc");
+    lata_fdt_prop_u32(&fdt, "#address-cells", 2);
+    lata_fdt_prop_u32(&fdt, "#size-cells", 2);
+
+    lata_fdt_begin_node(&fdt, "interrupt-controller@1c000000");
+    lata_fdt_prop_str(&fdt, "compatible", "arm,gic-400");
+    lata_fdt_prop_u32(&fdt, "#interrupt-cells", 3);
+    lata_fdt_prop_str(&fdt, "interrupt-controller", "");
+    {
+        uint32_t reg[4] = {
+            (uint32_t)(LATA_FDT_GICD_BASE >> 32), (uint32_t)LATA_FDT_GICD_BASE,
+            LATA_FDT_GICD_SIZE, 0
+        };
+        lata_fdt_prop_cells(&fdt, "reg", reg, 4);
+    }
+    lata_fdt_end_node(&fdt);
+
+    lata_fdt_begin_node(&fdt, "uart@1c090000");
+    lata_fdt_prop_str(&fdt, "compatible", "arm,sbsa-uart");
+    {
+        uint32_t reg[4] = {
+            (uint32_t)(LATA_FDT_UART_BASE >> 32), (uint32_t)LATA_FDT_UART_BASE,
+            LATA_FDT_UART_SIZE, 0
+        };
+        lata_fdt_prop_cells(&fdt, "reg", reg, 4);
+    }
+    lata_fdt_end_node(&fdt);
+    lata_fdt_end_node(&fdt); /* soc */
+
+    lata_fdt_begin_node(&fdt, "memory@40000000");
+    lata_fdt_prop_str(&fdt, "device_type", "memory");
+    {
+        uint32_t reg[4] = {
+            (uint32_t)(LATA_MACHINE_RAM_BASE >> 32),
+            (uint32_t)LATA_MACHINE_RAM_BASE,
+            (uint32_t)(m->sys.mem.ram_size >> 32),
+            (uint32_t)m->sys.mem.ram_size
+        };
+        lata_fdt_prop_cells(&fdt, "reg", reg, 4);
+    }
+    lata_fdt_end_node(&fdt);
+    lata_fdt_end_node(&fdt); /* root */
+
+    if (!lata_fdt_finish(&fdt, &size)) {
+        return 0;
+    }
     m->dtb_ready = true;
-    m->dtb_size = LATA_MACHINE_DTB_SIZE;
+    m->dtb_size = size;
     m->dtb_addr = LATA_MACHINE_RAM_BASE + LATA_MACHINE_DTB_RESERVE;
     return 1;
 }
