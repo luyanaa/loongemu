@@ -128,6 +128,17 @@ build/test_riscv_plic: tests/test_riscv_plic.c src/riscv_plic.c \
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I include \
 	      tests/test_riscv_plic.c src/riscv_plic.c src/mmio_bus.c -o $@
 
+# LATA interrupt substrate: GICv2-lite + the generic timer, host-tested.
+test-lata-gic: build/test_lata_gic
+	./build/test_lata_gic
+
+build/test_lata_gic: tests/test_lata_gic.c src/lata_gic.c src/lata_timer.c \
+                     include/loongemu/lata_gic.h include/loongemu/lata_timer.h
+	@mkdir -p build
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I include \
+	      tests/test_lata_gic.c src/lata_gic.c src/lata_timer.c -o $@
+
+
 build/test_riscv_acpi: tests/test_riscv_acpi.c src/riscv_acpi.c \
                        include/loongemu/riscv_acpi.h
 	@mkdir -p build

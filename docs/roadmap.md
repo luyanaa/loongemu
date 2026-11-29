@@ -67,6 +67,30 @@ changed - the loop then drops the cache and arena before the next dispatch
 (`smc_flushes`), which is the dispatcher's half of LATR's fence.i + shootdown
 contract. Tests drive both paths.
 
+**Interrupt substrate (2026-07, boot contract P1).** The two pieces the boot
+contract still needed are in, both as host-testable libraries:
+
+- `src/lata_gic.c` - a GICv2-lite: level-tracked line inputs, pending latch,
+  per-line enable, priority arbitration (lowest value, ties to lowest id),
+  GICD/GICC register decode with byte-exact IPRIORITYR access. 53 checks in
+  `make test-lata-gic`.
+- `src/lata_timer.c` - the EL1 physical generic timer: injected virtual
+  counter (deterministic, host-testable), CNTFRQ/CNTPCT/CVAL/TVAL/CTL
+  semantics with ISTATUS gating, one-shot compare firing its PPI line into
+  the GIC. Covered by the same test.
+
+Exception delivery to the EL1 vector table was already in (the ISA image
+exercises `lata_take_exception`, vector_index 1 -> VBAR+0x280); the runtime
+loop glue - `lata_gic_has_pending()` deciding to take an IRQ - stays with the
+board layer, which does not exist yet for LATA. Still open on the boot
+contract: a LATA machine loop (LATR's `latr_machine.c` is the reference),
+GICv2 SGI/SPI targets beyond CPU 0, and exclusive monitor + LSE atomics (P1).
+
+Still open on this line: reusing LATR's arena implementation rather than the same
+policy written twice, owner-side safepoint integration with the machine's halt
+path, and cross-core invalidation once vCPUs run in parallel (that last one is
+listed under 2.2 SMP).
+
 Still open on this line: reusing LATR's arena implementation rather than the same
 policy written twice, owner-side safepoint integration with the machine's halt
 path, and cross-core invalidation once vCPUs run in parallel (that last one is
