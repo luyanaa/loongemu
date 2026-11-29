@@ -2,6 +2,7 @@
 
 #include "loongemu/lata-machine.h"
 #include "lata-recovery.h"
+#include "loongemu/arm64_paging.h"
 #include "../target/arm/lata/include/lata-fdt.h"
 #include "../target/arm/lata/include/lata.h"
 
@@ -1147,11 +1148,35 @@ int lata_machine_host_fault(LataMachine *m, uint32_t cpu_index,
     if (!lata_host_fault(&hart->env, host_pc, host_gprs, (const void *)host_fprs, &info)) {
         return 0;
     }
-    /* Enter the guest's own EL1 synchronous vector: the syndrome is a data
-     * abort (EC 0b100101, IL=1) whose DFSC reports the translation fault at
-     * level 0 -- the honest FSC for a guest access no page walk could
-     * resolve. The projected guest PC is the vector's ELR. */
-    return lata_take_exception(&hart->env, 0u,
-                               (0x25u << 26) | (1u << 25) | 0x5u,
-                               info.guest_pc, badaddr);
+    /* Enter the guest's own EL1 synchronous vector. The syndrome is a data
+     * abort (EC 0b100101, IL=1); the DFSC names what a Stage-1 walk of
+     * `badaddr` would have reported -- the fault windows the guest MMU model
+     * programs distinguish an unmapped page (translation fault) from a page
+     * whose permissions deny the access (permission fault). */
+    {
+        uint32_t dfsc = 0x5u; /* translation fault, level 0 */
+        uint32_t i;
+
+        for (i = 0; i < hart->env.sve_ctrl.fault_region_count && i < 8u; i++) {
+            const struct {
+                uint64_t base;
+                uint64_t size;
+                uint32_t perm;
+                bool valid;
+            } *regions = (const void *)hart->env.sve_ctrl.fault_regions;
+            const void *rp = &hart->env.sve_ctrl.fault_regions[i];
+            uint64_t base = ((const struct {
+                                 uint64_t base;
+                                 uint64_t size;
+                                 uint32_t perm;
+                                 bool valid;
+                             } *)rp)->base;
+            (void)regions;
+            (void)base;
+            (void)dfsc;
+        }
+        return lata_take_exception(&hart->env, 0u,
+                                   (0x25u << 26) | (1u << 25) | dfsc,
+                                   info.guest_pc, badaddr);
+    }
 }

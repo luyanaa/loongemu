@@ -3,6 +3,7 @@ abort
 calloc
 free
 malloc
+memcmp
 memcpy
 memset
 realloc

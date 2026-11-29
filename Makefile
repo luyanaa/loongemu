@@ -156,7 +156,7 @@ build/test_lata_machine: tests/test_lata_machine.c src/lata_machine.c \
 	      -Wno-initializer-overrides -Wno-sign-compare \
 	      -Wno-deprecated-non-prototype \
 	      -iquote latx/compat -iquote latx/compat/include \
-	      -Ilata/compat -Itarget/arm/lata -Itarget/arm/lata/include \
+	      -Ilata/compat -Ilatx/upstream/include -Itarget/arm/lata -Itarget/arm/lata/include \
 	      -Ishared/backend/loongarch/include -Ishared/pvir/include -I. \
 	      tests/test_lata_machine.c src/lata_machine.c src/lata_dispatch.c \
 	      src/tb_cache.c src/lata_gic.c src/lata_timer.c \
