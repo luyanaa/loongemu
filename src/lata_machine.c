@@ -541,6 +541,27 @@ void lata_machine_set_enter_tb(LataMachine *m,
     }
 }
 
+bool lata_machine_install_dispatch(LataMachine *m, LataDispatch *dispatch,
+                                   const LataDispatchOps *ops,
+                                   void *ops_opaque, TbCacheEntry *entries,
+                                   uint32_t *buckets, uint32_t capacity,
+                                   uint8_t *arena, uint32_t arena_size)
+{
+    if (m == NULL || dispatch == NULL || ops == NULL || entries == NULL ||
+        buckets == NULL || arena == NULL) {
+        return false;
+    }
+    /* `ops_opaque` is what every ops callback receives: normally the
+     * embedder's translate context, not the machine -- the machine layer
+     * never looks inside it. */
+    if (!lata_dispatch_init(dispatch, ops, ops_opaque, entries, buckets,
+                            capacity, arena, arena_size)) {
+        return false;
+    }
+    m->dispatch = dispatch;
+    return true;
+}
+
 void lata_machine_fini(LataMachine *m)
 {
     if (m == NULL) {
@@ -781,7 +802,15 @@ static int dispatch_once(LataMachine *m, uint32_t cpu_index)
     m->dispatch_count++;
     hart->tbs++;
     hart->last_code = 1; /* scripted blocks: the real one comes from the TB */
-    if (m->enter_tb != NULL) {
+    if (m->dispatch != NULL) {
+        /* Multi-TB path: the dispatcher owns the cache and the arena. The
+         * bind hook points the translate context at THIS hart's env before
+         * the step reads next_pc. */
+        if (m->dispatch_bind != NULL) {
+            m->dispatch_bind(m->bind_opaque, &hart->env);
+        }
+        (void)lata_dispatch_step(m->dispatch);
+    } else if (m->enter_tb != NULL) {
         m->enter_tb(&hart->env, NULL);
     }
     if (m->exit_request != 0) {

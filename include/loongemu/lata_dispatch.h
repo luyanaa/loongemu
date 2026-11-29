@@ -121,6 +121,12 @@ bool lata_dispatch_init(LataDispatch *d, const LataDispatchOps *ops,
  * Returns the number of TBs executed. */
 uint64_t lata_dispatch_run(LataDispatch *d);
 
+/* Step exactly one TB (translate on a miss, enter once). Returns false when
+ * `ops->halt` fired, a translation failed, or the arena could not fit the
+ * block even after a reclaim. The machine's dispatch_once() calls this when
+ * it wants the block boundary, not the loop. */
+bool lata_dispatch_step(LataDispatch *d);
+
 /* Drop all cached TBs and reclaim the arena. A safepoint: legal only between
  * TBs. A call from inside ops->enter is refused and counted in
  * safepoint_violations, because the code being executed lives in that arena. */

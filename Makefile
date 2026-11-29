@@ -143,16 +143,19 @@ test-lata-machine: build/test_lata_machine
 	./build/test_lata_machine
 
 build/test_lata_machine: tests/test_lata_machine.c src/lata_machine.c \
-                         src/lata_gic.c src/lata_timer.c \
+                         src/lata_dispatch.c src/lata_gic.c src/lata_timer.c \
                          target/arm/lata/lata-fdt.c \
                          include/loongemu/lata-machine.h \
+                         include/loongemu/lata_dispatch.h \
                          include/loongemu/lata_gic.h include/loongemu/lata_timer.h \
+                         include/loongemu/tb_cache.h \
                          target/arm/lata/include/lata-fdt.h
 	@mkdir -p build
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -pthread -I include \
 	      -Ilata/compat -Itarget/arm/lata -I.. \
-	      tests/test_lata_machine.c src/lata_machine.c src/lata_gic.c \
-	      src/lata_timer.c target/arm/lata/lata-fdt.c -o $@
+	      tests/test_lata_machine.c src/lata_machine.c src/lata_dispatch.c \
+	      src/tb_cache.c src/lata_gic.c src/lata_timer.c \
+	      target/arm/lata/lata-fdt.c -o $@
 
 
 build/test_riscv_acpi: tests/test_riscv_acpi.c src/riscv_acpi.c \

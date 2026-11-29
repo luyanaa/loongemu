@@ -21,6 +21,7 @@
 #include "exec/exec-all.h"
 #include "tcg/tcg.h"
 #include "loongemu/lata-machine.h"
+#include "lata-dispatch.h"
 
 /* The real translator pipeline, linked from the LATA core. */
 extern void lata_tr_data_init(void *env);
@@ -54,12 +55,6 @@ static uint64_t tb_pcs[2];
 void lata_enter_tb(void *envp, void *code);
 void *stderr;
 
-/* Forward decls for the exit-marker routing inside enter_tb (defined below).
- * The guest publishes 32-bit words; a 64-bit read spans two of them, so the
- * checks mask to the word they name. */
-static LataMachine *g_machine;
-static uint32_t rd32(uint64_t pa);
-
 /* The guest's shared page (see lata_smp_guest.S): the driver and the guest
  * agree on the layout. The guest builds its SHARE literal as RAM base +
  * 0x1000 (movz/movk), so the driver polls the same page one page above the
@@ -70,6 +65,36 @@ static uint32_t rd32(uint64_t pa);
 #define SHARE_H0_DONE (SHARE + 0x18)
 #define SHARE_H1_DONE (SHARE + 0x20)
 #define SHARE_EXIT (SHARE + 0x28)
+
+static LataDispatch drv_dispatch;
+static LataTranslateCtx drv_tctx;
+static TbCacheEntry drv_entries[64];
+static uint32_t drv_buckets[64];
+static uint8_t drv_arena[256u * 1024u]
+    __attribute__((aligned(4096)));
+static const LataDispatchOps *drv_ops;
+
+
+/* halt: the machine's exit request ends the loop. */
+static bool drv_halt(void *opaque)
+{
+    return opaque != NULL && ((LataMachine *)opaque)->exit_request != 0;
+}
+
+/* bind: point the translate context at the hart that is about to run. */
+static void drv_bind(void *opaque, CPUARMState *env)
+{
+    (void)opaque;
+    drv_tctx.env = env;
+    drv_tctx.cpu = &cpus[env != NULL ? (unsigned)env->hartid : 0];
+    drv_tctx.cpu->env_ptr = env;
+    drv_tctx.tb = &tbs[env != NULL ? (unsigned)env->hartid : 0];
+}
+
+/* The guest publishes 32-bit words; a 64-bit read spans two of them, so the
+ * checks mask to the word they name. */
+static LataMachine *g_machine;
+static uint32_t rd32(uint64_t pa);
 
 /*
  * The real enter_tb: translate the guest PC this hart is at (the LATA
@@ -105,13 +130,18 @@ static void lata_smp_enter_tb(void *envp, void *code)
      * spills the guest GPRs to env and returns here. */
     ((void (*)(void *, void *))(uintptr_t)context_switch_bt_to_native)(
         envp, code_bufs[hart]);
-    /* Translated stores are identity-mapped, so the guest's exit-marker
-     * store lands in the shared page, not in the machine model. The driver
-     * routes the exit request on its behalf: this is the block boundary the
-     * machine honours the request at. */
-    if (g_machine != NULL && rd32(SHARE_EXIT) == 0x5555 &&
-        g_machine->exit_request == 0) {
-        lata_machine_mmio_write(g_machine, hart, LATA_MACHINE_EXIT_BASE, 4,
+}
+
+/* enter: the adapter's compiled-TB entry, wrapped with the exit-marker
+ * routing. Translated stores are identity-mapped, so the guest's marker
+ * store lands in the shared page, not in the machine model; the driver
+ * routes the machine's exit request on its behalf at the TB boundary. */
+static void drv_enter(void *opaque, uint64_t pc, void *code_addr)
+{
+    lata_enter_compiled_tb(opaque, pc, code_addr);
+    if (g_machine != NULL && g_machine->exit_request == 0 &&
+        rd32(SHARE_EXIT) == 0x5555) {
+        lata_machine_mmio_write(g_machine, 0, LATA_MACHINE_EXIT_BASE, 4,
                                 0x5555);
     }
 }
@@ -221,9 +251,8 @@ static char kstack[65536] __attribute__((aligned(16), used));
 static uint8_t machine_ram[16u << 20]
     __attribute__((section(".machine_ram"), aligned(4096)));
 
-/* The machine under test, for the exit-marker routing in enter_tb. */
-static LataMachine *g_machine;
-
+/* The multi-TB dispatcher's state, ops and storage: the arena holds the
+ * emitted host code, the cache keys it by (pc, as, el). */
 int kmain(void)
 {
     LataMachine m;
@@ -265,13 +294,37 @@ int kmain(void)
     }
 
     latx_bare_uart_puts("lata-smp: step enter_tb\n");
-    /* The machine dispatches through the real translator pipeline. */
-    lata_machine_set_enter_tb(&m, lata_smp_enter_tb);
     /* Per-hart translator state first: the stub generators below run the
      * translator's assembler, so a bound tr_data must exist. */
     for (unsigned i = 0; i < 2; i++) {
         lata_tr_data_init(&envs[i]);
         envs[i].hartid = i;
+    }
+    /* Build the ops table for the installed dispatcher: translate = the real
+     * pipeline (target_disasm -> ... -> bounded assemble), enter = the
+     * generated stubs, halt = the machine's exit request. */
+    drv_ops = lata_translate_ops(&drv_tctx, drv_halt, NULL);
+    /* Wrap the adapter's enter with the exit-marker routing: the driver
+     * polls the shared page after every TB and routes the machine's exit
+     * request when the guest stores the marker. */
+    {
+        LataDispatchOps *o = (LataDispatchOps *)drv_ops;
+
+        o->enter = drv_enter;
+    }
+    m.dispatch_bind = drv_bind;
+    m.bind_opaque = NULL;
+    /* Install the multi-TB dispatcher: dispatch_once() now serves cached
+     * host code from the arena instead of re-translating per dispatch.
+     * The ctx's env is rebound to the running hart by dispatch_bind. */
+    {
+        if (!lata_machine_install_dispatch(&m, &drv_dispatch, drv_ops,
+                                           &drv_tctx, drv_entries, drv_buckets,
+                                           64, drv_arena,
+                                           sizeof(drv_arena))) {
+            latx_bare_uart_puts("lata-smp: FAIL dispatch install\n");
+            return 1;
+        }
     }
     /* Enable FPE+SSE (the exit stub reads/writes FCSR; the FP unit must be
      * on in the bare image, EUEN is clear at reset). */

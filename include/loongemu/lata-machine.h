@@ -21,6 +21,7 @@
 
 #include "loongemu/lata_gic.h"
 #include "loongemu/lata_timer.h"
+#include "loongemu/lata_dispatch.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -188,6 +189,9 @@ typedef struct LataMachineCpu {
     LataTimer timer;
 } LataMachineCpu;
 
+typedef struct LataMachineCpu LataMachineCpu;
+typedef struct LataDispatch LataDispatch;
+
 typedef struct LataMachine {
     LataSystem sys;
     uint32_t ncpu;
@@ -213,12 +217,32 @@ typedef struct LataMachine {
     void (*translate_tb)(void *env, uint64_t pc);
     void (*translated_tb)(void *env, uint64_t pc, uint32_t host_words,
                           uint32_t guest_insns);
+    /* Multi-TB dispatcher: step one cached TB per dispatch_once. */
+    LataDispatch *dispatch;
+    /* Per-step rebind: points the translate context at the hart that is
+     * about to run, so the ops' next_pc reads the right env. */
+    void (*dispatch_bind)(void *opaque, CPUARMState *env);
+    void *bind_opaque;
     void *enter_tb_opaque;
+    /* Multi-TB dispatcher (loongemu/lata_dispatch.h), NULL until installed. */
     char bootargs[256];
 } LataMachine;
 
 void lata_machine_set_enter_tb(LataMachine *m,
                                void (*enter_tb)(void *env, void *code));
+
+/*
+ * Install the multi-TB dispatcher (loongemu/lata_dispatch.h): dispatch_once()
+ * then serves cached host code from (entries, buckets, arena) instead of
+ * calling the per-TB enter_tb hook every time. Caller owns all storage; the
+ * cache keys on (pc, address space, exception level), so the same arena is
+ * shared by every hart of this machine.
+ */
+bool lata_machine_install_dispatch(LataMachine *m, LataDispatch *dispatch,
+                                   const LataDispatchOps *ops,
+                                   void *ops_opaque, TbCacheEntry *entries,
+                                   uint32_t *buckets, uint32_t capacity,
+                                   uint8_t *arena, uint32_t arena_size);
 
 /* `work` is split into one staging buffer per CPU. */
 int lata_machine_init(LataMachine *m, uint8_t *ram, uint64_t ram_size,
