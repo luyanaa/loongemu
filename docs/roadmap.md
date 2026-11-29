@@ -147,6 +147,15 @@ it is not relearned:
 Still open on this line: exclusive monitor + LSE atomics (P1), and the FDT's
 shape once real devices route through MMIO (cpu-release-addr is already
 spin-table).
+**2.1 dispatch step wired into the machine - DONE.** `lata_dispatch_step()`
+(the single-TB entry, from `src/lata_dispatch.c`) is what the machine's
+`dispatch_once()` calls when a multi-TB dispatcher is installed: one cached
+TB per call, with the SMC epoch, arena reclaim and the per-hart rebind all
+applied by the same code the ISA harness validated. The install API is
+`lata_machine_install_dispatch()`; the per-step rebind hook is
+`m->dispatch_bind` / `m->bind_opaque`. The bare image installs the real
+pipeline through `lata_translate_ops()`.
+
 
 Still open on this line: reusing LATR's arena implementation rather than the same
 policy written twice, owner-side safepoint integration with the machine's halt
