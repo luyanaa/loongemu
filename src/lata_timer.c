@@ -34,21 +34,22 @@ void lata_timer_advance(LataTimer *t, uint64_t ticks)
 
 void lata_timer_evaluate(LataTimer *t)
 {
-    int asserted;
+    int condition, line;
 
     if (t == NULL || t->gic == NULL) {
         return;
     }
-    asserted = (t->ctl & LATA_TIMER_CTL_ENABLE) &&
-               !(t->ctl & LATA_TIMER_CTL_IMASK) &&
-               timer_condition_met(t);
-    /* ISTATUS mirrors the gated condition; the line carries it. */
-    if (asserted) {
+    /* ISTATUS reports the timer condition itself, independent of IMASK; the
+     * IRQ line additionally honours IMASK (ARM: CNTP_CTL.ISTATUS does not
+     * follow CNTP_CTL.IMASK). */
+    condition = (t->ctl & LATA_TIMER_CTL_ENABLE) && timer_condition_met(t);
+    line = condition && !(t->ctl & LATA_TIMER_CTL_IMASK);
+    if (condition) {
         t->ctl |= LATA_TIMER_CTL_ISTATUS;
     } else {
         t->ctl &= ~LATA_TIMER_CTL_ISTATUS;
     }
-    lata_gic_set_line(t->gic, t->cpu, t->irq_id, asserted);
+    lata_gic_set_line(t->gic, t->cpu, t->irq_id, line);
 }
 
 uint64_t lata_timer_read_cntpct(const LataTimer *t)
@@ -80,21 +81,23 @@ void lata_timer_write_tval(LataTimer *t, uint32_t tval)
     if (t == NULL) {
         return;
     }
-    /* TVAL is a down-counter view of CVAL: CVAL = CNTPCT + TVAL. */
-    t->cval = t->now_ticks + (uint64_t)tval;
+    /* Architectural TVAL write: CNTP_CVAL = CNTPCT + (int64)(int32)TVAL --
+     * the 32-bit view is sign-extended, so a TVAL of 0xffffffff sets a CVAL
+     * one tick in the past and the timer condition fires immediately. */
+    t->cval = t->now_ticks + (uint64_t)(int64_t)(int32_t)tval;
     lata_timer_evaluate(t);
 }
 
 uint32_t lata_timer_read_tval(const LataTimer *t)
 {
-    uint64_t remaining;
-
     if (t == NULL) {
         return 0;
     }
-    remaining = t->cval > t->now_ticks ? t->cval - t->now_ticks : 0;
-    /* Architectural reads of TVAL clamp at 0 and at 2^32-1. */
-    return remaining > UINT32_MAX ? UINT32_MAX : (uint32_t)remaining;
+    /* Architectural read: CNTP_TVAL = CNTP_CVAL - CNTPCT, truncated to 32
+     * bits. An expired timer reads as the wrapped negative value; the wrap
+     * (not a clamp) is what lets software reload a fired timer by reading
+     * TVAL and writing it back. */
+    return (uint32_t)(t->cval - t->now_ticks);
 }
 
 void lata_timer_write_ctl(LataTimer *t, uint32_t ctl)

@@ -152,11 +152,12 @@ int main(void)
     CHECK(lata_gic_has_pending(&gic, 0) == 1, "unmasked re-fire after completion");
     drop_line(&gic, EL1_PHYS_TIMER_PPI);
 
-    /* Masking gates ISTATUS and drops the line. */
+    /* Masking drops the line but never the readable condition: ISTATUS
+     * follows the timer condition, IMASK only gates the output. */
     lata_timer_write_ctl(&timer,
                          LATA_TIMER_CTL_ENABLE | LATA_TIMER_CTL_IMASK);
-    CHECK((lata_timer_read_ctl(&timer) & LATA_TIMER_CTL_ISTATUS) == 0,
-          "IMASK gates ISTATUS");
+    CHECK((lata_timer_read_ctl(&timer) & LATA_TIMER_CTL_ISTATUS) != 0,
+          "ISTATUS survives IMASK");
     CHECK(lata_gic_has_pending(&gic, 0) == 0, "the line dropped with the mask");
 
     /* Re-arm through TVAL.  Re-enabling with the old compare still met
@@ -173,10 +174,12 @@ int main(void)
           "TVAL clamps at 0 once the condition is met");
     drop_line(&gic, EL1_PHYS_TIMER_PPI);
 
-    /* TVAL clamps at 0xffffffff for far-future compares. */
+    /* TVAL is the low 32 bits of CVAL - CNTPCT: a far-future compare reads
+     * as the truncated difference, and a fired timer wraps negative. */
     lata_timer_write_cval(&timer, UINT64_C(1) << 40);
-    CHECK(lata_timer_read_tval(&timer) == 0xffffffffu,
-          "TVAL clamps at the 32-bit maximum");
+    CHECK(lata_timer_read_tval(&timer) ==
+              (uint32_t)((UINT64_C(1) << 40) - timer.now_ticks),
+          "TVAL reads the truncated compare difference");
 
     /* GICC decode: CTLR and EOIR/complete. */
     CHECK(lata_gic_cpu_read32(&gic, 0, 0x000) == 0u, "GICC CTLR starts clear");

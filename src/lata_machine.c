@@ -623,7 +623,7 @@ int lata_machine_cpu_on(LataMachine *m, uint32_t cpu_index, uint64_t entry)
         }
     }
     hart->env.pc = entry;
-    hart->env.pstate = 0x5u; /* EL1h, DAIF masked */
+    hart->env.pstate = 0x3c5u; /* EL1h, DAIF all masked (boot contract) */
     hart->online = true;
     lata_hart_set_command(&hart->park, LATA_HART_RUN);
     return 1;
@@ -752,7 +752,7 @@ int lata_machine_boot(LataMachine *m)
     boot->env.xregs[2] = 0;
     boot->env.xregs[3] = 0;
     boot->env.pc = m->firmware_entry;
-    boot->env.pstate = 0x5u; /* EL1h, DAIF masked */
+    boot->env.pstate = 0x3c5u; /* EL1h, DAIF all masked (boot contract) */
     boot->online = true;
     lata_hart_set_command(&boot->park, LATA_HART_RUN);
     m->booted = true;
@@ -876,7 +876,7 @@ int lata_machine_run_hart(LataMachine *m, uint32_t cpu_index, uint32_t max_tbs)
     return 1;
 }
 
-void lata_machine_tick(LataMachine *m, uint64_t ns)
+void lata_machine_tick(LataMachine *m, uint64_t ticks)
 {
     uint32_t cpu;
 
@@ -887,7 +887,7 @@ void lata_machine_tick(LataMachine *m, uint64_t ns)
         if (!m->cpu[cpu].online) {
             continue;
         }
-        lata_timer_advance(&m->cpu[cpu].timer, ns);
+        lata_timer_advance(&m->cpu[cpu].timer, ticks);
         if ((lata_timer_read_ctl(&m->cpu[cpu].timer) &
              LATA_TIMER_CTL_ISTATUS) != 0) {
             /* The comparator came due: latch the PPI and wake the CPU. */

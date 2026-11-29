@@ -240,7 +240,9 @@ int lata_machine_run(LataMachine *m, uint32_t max_tbs);
  * 0 = failure and the machine is marked failed.
  */
 int lata_machine_run_hart(LataMachine *m, uint32_t cpu_index, uint32_t max_tbs);
-void lata_machine_tick(LataMachine *m, uint64_t ns);
+/* `ticks` advances the shared system counter (one tick at CNTFRQ,
+ * not nanoseconds: the bare-metal driver converts first). */
+void lata_machine_tick(LataMachine *m, uint64_t ticks);
 /* Makes progress possible on a parked CPU. */
 void lata_machine_wake_hart(LataMachine *m, uint32_t cpu_index);
 uint64_t lata_machine_wake_events(const LataMachine *m);
