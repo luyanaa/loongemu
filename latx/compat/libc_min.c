@@ -11,7 +11,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include "string.h"
-#include "stdio.h"
+#include <stdio.h>
 #include "stdlib.h"
 #include "latx_bare.h"
 #include "qemu/log.h"

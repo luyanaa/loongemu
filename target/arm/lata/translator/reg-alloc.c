@@ -96,7 +96,6 @@ const uint64 la_ir2_opnd_tab[] = {
     REG_MAP_DEF(la_s5, (uint64)&s5_ir2_opnd),
     REG_MAP_DEF(la_s6, (uint64)&s6_ir2_opnd),
     REG_MAP_DEF(la_s7, (uint64)&s7_ir2_opnd),
-    REG_MAP_DEF(la_s7, (uint64)&s7_ir2_opnd),
 };
 
 /*
@@ -358,9 +357,7 @@ static int ra_alloc_itemp_num(void)
     if ((lsenv->tr_data->itemp_status & full) == full) {
         lata_regcache_evict_itemp();
     }
-    __asm("cto.w %0, %1\n\t"
-          : "=r"(cto_num)
-          : "r"(lsenv->tr_data->itemp_status));
+    cto_num = __builtin_ctz(~(unsigned)lsenv->tr_data->itemp_status);
     lsassertm(cto_num < itemp_status_num,
               "\n%s:%d alloc itemp failed, cto_num %d\n",
               __func__, __LINE__, cto_num);
@@ -414,9 +411,7 @@ static int ra_alloc_ftemp_num(void)
     int spill_attempts = 0;
 
     for (;;) {
-        __asm("cto.w %0, %1\n\t"
-              : "=r"(cto_num)
-              : "r"(lsenv->tr_data->ftemp_status));
+        cto_num = __builtin_ctz(~(unsigned)lsenv->tr_data->ftemp_status);
         if (cto_num < ra_ftemp_pool_size()) {
             break;
         }

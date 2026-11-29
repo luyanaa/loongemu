@@ -152,10 +152,27 @@ build/test_lata_machine: tests/test_lata_machine.c src/lata_machine.c \
                          target/arm/lata/include/lata-fdt.h
 	@mkdir -p build
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -pthread -I include \
-	      -Ilata/compat -Itarget/arm/lata -I.. \
+	      -Wno-unused-parameter -Wno-unused-function \
+	      -Wno-initializer-overrides -Wno-sign-compare \
+	      -Wno-deprecated-non-prototype \
+	      -iquote latx/compat -iquote latx/compat/include \
+	      -Ilata/compat -Itarget/arm/lata -Itarget/arm/lata/include \
+	      -Ishared/backend/loongarch/include -Ishared/pvir/include -I. \
 	      tests/test_lata_machine.c src/lata_machine.c src/lata_dispatch.c \
 	      src/tb_cache.c src/lata_gic.c src/lata_timer.c \
-	      target/arm/lata/lata-fdt.c -o $@
+	      target/arm/lata/lata.c target/arm/lata/lata-fdt.c \
+	      target/arm/lata/mem.c \
+	      target/arm/lata/translator/tb-insn-map.c \
+	      target/arm/lata/translator/reg-alloc.c \
+	      target/arm/lata/translator/macro-helper.c \
+	      target/arm/lata/translator/sve-helper.c \
+	      target/arm/lata/translator/sve-helper-support.c \
+	      target/arm/lata/ftemp-snapshot.c lata/vcache.c lata/runtime.c \
+	      shared/backend/loongarch/ir2.c shared/backend/loongarch/ir2-assemble.c \
+	      shared/backend/loongarch/la-append.c \
+	      shared/pvir/src/pvir.c \
+	      latx/runtime/cpu_features.c \
+	      -o $@
 
 
 build/test_riscv_acpi: tests/test_riscv_acpi.c src/riscv_acpi.c \

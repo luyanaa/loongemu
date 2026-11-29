@@ -3,7 +3,7 @@
 
 #include "ir2.h"
 #include "reg-map.h"
-#include "stdio.h"
+#include <stdio.h>
 #include "lata.h"
 //extern __thread TRANSLATION_DATA *tr_data;
 

@@ -21,7 +21,7 @@ typedef struct MTRRVar { uint64_t base; uint64_t mask; } MTRRVar;
 typedef enum TPRAccess { TPR_ACCESS_READ, TPR_ACCESS_WRITE } TPRAccess;
 typedef struct CPUBreakpoint CPUBreakpoint;
 typedef struct CPUWatchpoint CPUWatchpoint;
-typedef struct latx_ucontext ucontext_t;
+typedef struct latx_ucontext latx_ucontext_t;
 typedef struct CPUCacheInfo { int unused; } CPUCacheInfo;
 typedef struct CPUCaches { CPUCacheInfo *l1d_cache, *l1i_cache, *l2_cache, *l3_cache; } CPUCaches;
 typedef struct HVFX86LazyFlags { target_ulong result; target_ulong auxbits; } HVFX86LazyFlags;
@@ -555,7 +555,7 @@ typedef struct CPUX86State {
 
     unsigned nr_dies;
 #ifdef CONFIG_LATX
-    ucontext_t *puc;
+    latx_ucontext_t *puc;
     uintptr_t insn_save[2];
     target_ulong kzt_guest_stack_base;
 #ifdef CONFIG_LATX_KZT
@@ -1110,7 +1110,8 @@ static inline MemTxAttrs cpu_get_mem_attrs(CPUArchState *env)
 struct X86CPU { CPUX86State env; void *apic_state; uint64_t ucode_rev; };
 typedef struct X86CPU X86CPU;
 #define X86_CPU(cpu) ((X86CPU *)(cpu))
-#define env_archcpu(env) ((X86CPU *)(env))
+/* env_archcpu: the bare build's CPUARMState embeds arm_cpu directly. */
+#define env_archcpu(env) (&(env)->arm_cpu)
 #define CPU(cs) ((CPUState *)(cs))
 #define CPU_NEXT(cs) ((CPUState *)0)
 typedef struct CPUState {

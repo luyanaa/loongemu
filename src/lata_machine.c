@@ -1,8 +1,9 @@
 #include <string.h>
 
 #include "loongemu/lata-machine.h"
-
+#include "lata-recovery.h"
 #include "../target/arm/lata/include/lata-fdt.h"
+#include "../target/arm/lata/include/lata.h"
 
 /* ---- Hart sync (plain C11 atomics, hosted and freestanding) ---------- */
 
@@ -938,7 +939,9 @@ int lata_machine_host_fault(LataMachine *m, uint32_t cpu_index,
                             const uint64_t host_fprs[32])
 {
     LataMachineCpu *hart;
+    LataRecoveryFaultInfo info;
 
+    (void)cause;
     if (m == NULL || cpu_index >= m->ncpu) {
         return 0;
     }
@@ -946,13 +949,17 @@ int lata_machine_host_fault(LataMachine *m, uint32_t cpu_index,
     if (!hart->online) {
         return 0;
     }
-    (void)host_gprs;
-    (void)host_fprs;
-    (void)host_pc;
-    /* Attribute the fault and enter the guest's own EL1 handler. */
-    m->trapped = true;
-    m->trap_count++;
-    hart->env.esr_el1 = cause;
-    hart->env.sve_ctrl.last_fault_va = badaddr;
-    return 1;
+    /* Resolve the faulting span, apply the recovery bindings and project the
+     * guest state. Fail closed when the fault is not from translated code:
+     * there is no honest guest PC to enter a vector with. */
+    if (!lata_host_fault(&hart->env, host_pc, host_gprs, (const void *)host_fprs, &info)) {
+        return 0;
+    }
+    /* Enter the guest's own EL1 synchronous vector: the syndrome is a data
+     * abort (EC 0b100101, IL=1) whose DFSC reports the translation fault at
+     * level 0 -- the honest FSC for a guest access no page walk could
+     * resolve. The projected guest PC is the vector's ELR. */
+    return lata_take_exception(&hart->env, 0u,
+                               (0x25u << 26) | (1u << 25) | 0x5u,
+                               info.guest_pc, badaddr);
 }

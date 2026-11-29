@@ -738,6 +738,7 @@ static void regcache_store(int reg, IR2_OPND value)
     LataRegCacheEntry *entries = lsenv->tr_data->regcache.gpr;
     LataRegCacheEntry *entry = &entries[reg];
     int slot = regcache_temp_slot(value._reg_num);
+    (void)slot; /* consulted only by the writeback assert below */
     lsassertm(arm_la_map[reg] < 0,
               "only env-resident GPRs may enter the register cache");
     lsassertm(slot >= 0, "guest register writeback requires an itemp");
@@ -1810,7 +1811,7 @@ void store_gpr_dst(int i, IR2_OPND opnd)
     if (arm_la_map[i] < 0 && opnd.val != 0) {
         regcache_store(i, opnd);
     } else if (i >= 0 && i < 31 && arm_la_map[i] >= 0 &&
-               opnd.val != arm_la_map[i]) {
+               opnd.val != (uint32)arm_la_map[i]) {
         la_mov64(ir2_opnd_new(IR2_OPND_GPR, arm_la_map[i]), opnd);
     }
 }
