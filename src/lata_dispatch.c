@@ -24,6 +24,14 @@ bool lata_dispatch_init(LataDispatch *d, const LataDispatchOps *ops,
     if (!is_pow2(capacity) || arena_size == 0) {
         return false;
     }
+    /* Required callbacks: a NULL among these would crash the step loop. The
+     * optional ones (sync_icache, smc_epoch) are documented as deliberate
+     * NULLs when the embedder owns them. */
+    if (ops->translate == NULL || ops->enter == NULL || ops->next_pc == NULL ||
+        ops->address_space == NULL || ops->mapping_epoch == NULL ||
+        ops->exception_level == NULL || ops->halt == NULL) {
+        return false;
+    }
     d->ops = ops;
     d->opaque = opaque;
     d->entries = entries;
@@ -167,6 +175,7 @@ bool lata_dispatch_step(LataDispatch *d)
     if (d->ops->sync_icache != NULL) {
         d->ops->sync_icache(d->opaque, code, bytes);
     }
+    d->translated++;
     e = tbc_insert_mode(&d->cache, pc, mapping_epoch, asid, el, 0);
     if (e != NULL) {
         e->code = (uint64_t)(uintptr_t)code;
