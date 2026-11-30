@@ -8280,6 +8280,31 @@ cun_probe_done:;
               1, "DC ZVA / IC IVAU / IALLU / CIVAC / CTR / DCZID decode");
     }
 
+    /* MSR (immediate) PSTATE fields: PAN, UAO, DAIFSet, DAIFClear. The
+     * lowering is a pstate read-modify-write in generated code; the final
+     * state pins the whole group:
+     *   daifset #0xf  -> DAIF = 0x3c0
+     *   pan #1, uao #1 -> bits 23, 25
+     *   pan #0        -> bit 23 cleared
+     *   daifclear #0x5 -> bits 6 and 8 cleared from 0x3c0 -> 0x280
+     */
+    {
+        static uint32_t pstate_msrs[] __attribute__((aligned(16))) = {
+            0xd5034fdfu, /* msr daifset, #0xf */
+            0xd500419fu, /* msr pan, #1 */
+            0xd500417fu, /* msr uao, #1 */
+            0xd500409fu, /* msr pan, #0 */
+            0xd50345ffu, /* msr daifclear, #0x5 */
+        };
+        for (size_t i = 0; i < sizeof(env); ++i) ((uint8_t *)&env)[i] = 0;
+        latx_bare_uart_puts("lata-isa: pstate-msrs begin\n");
+        check(sve_run_a64_tb(pstate_msrs, 5, 128, 0x0fu, false,
+                             "PSTATE MSR immediates"),
+              1, "MSR i PAN/UAO/DAIFSET/DAIFCLEAR decode and run");
+        check(env.pstate, (uint32_t)(UINT32_C(1) << 25 | 0x280),
+              "PSTATE ends with UAO set, PAN clear, DAIF=0x280");
+    }
+
     /*
      * Detector self-test plus the real assertion: the LBT path must have emitted
      * some LBT instructions (otherwise this hook is vacuous), and the software

@@ -38,8 +38,9 @@ static LataMachine *g_mmu_machine;
 typedef struct LataSoftTlbEntry {
     uint64_t va_page;
     uint64_t pa_page;
-    uint32_t perm;    /* effective R/W/X at fill time */
-    uint32_t gen_lo;  /* low 32 bits of the generation at fill time */
+    uint32_t perm;     /* effective R/W/X at fill time */
+    uint32_t el0_perm; /* R/W the mapping grants EL0 (PAN's input) */
+    uint32_t gen_lo;   /* low 32 bits of the generation at fill time */
 } LataSoftTlbEntry;
 
 static LataSoftTlbEntry g_softtlb[LATA_MACHINE_MAX_CPU][LATA_SOFTTLB_BUCKETS];
@@ -58,6 +59,7 @@ static void softtlb_fill(uint32_t cpu, uint64_t va, const Arm64Translation *tr)
     e->va_page = va & ~(UINT64_C(0xfff));
     e->pa_page = tr->pa & ~(UINT64_C(0xfff));
     e->perm = tr->perm;
+    e->el0_perm = tr->el0_perm;
     e->gen_lo = softtlb_gen(cpu);
 }
 
@@ -71,6 +73,18 @@ static int softtlb_hit(uint32_t cpu, uint64_t va, uint32_t need)
         return 0;
     }
     return (e->perm & need) == need;
+}
+
+/* The el0 rights of the entry covering `va`, or 0 when none is valid. */
+static uint32_t softtlb_el0_perm(uint32_t cpu, uint64_t va)
+{
+    uint32_t bucket = (uint32_t)((va >> 12) % LATA_SOFTTLB_BUCKETS);
+    const LataSoftTlbEntry *e = &g_softtlb[cpu][bucket];
+
+    if (e->gen_lo != softtlb_gen(cpu) || e->va_page != (va & ~UINT64_C(0xfff))) {
+        return 0;
+    }
+    return e->el0_perm;
 }
 
 static uint64_t softtlb_pa(uint32_t cpu, uint64_t va)
@@ -127,6 +141,10 @@ static LataGuestMemStatus walk_status(Arm64WalkResult r)
     }
 }
 
+/* PSTATE.PAN (bit 23): when set at EL1, data accesses to pages the mapping
+ * grants EL0 are permission faults, whatever the EL1 rights say. */
+#define LATA_PSTATE_PAN (UINT32_C(1) << 23)
+
 static uint32_t access_bits(size_t size, bool is_write, uint64_t vaddr)
 {
     uint32_t a = is_write ? ARM64_ACCESS_WRITE : ARM64_ACCESS_READ;
@@ -153,6 +171,13 @@ static LataGuestMemStatus translate_one(LataMachine *m, CPUARMState *env,
     if (vaddr + size > page_end) {
         return LATA_MEM_FAULT_ALIGNMENT; /* caller splits cross-page spans */
     }
+    /* PAN gates both the hit and the walk path: it can flip mid-TB, so the
+     * check must not be folded into the cached permission word alone. */
+    if ((env->pstate & LATA_PSTATE_PAN) != 0 &&
+        (softtlb_el0_perm(cpu, vaddr) & need &
+         (ARM64_ACCESS_READ | ARM64_ACCESS_WRITE)) != 0) {
+        return LATA_MEM_FAULT_PERMISSION;
+    }
     if (softtlb_hit(cpu, vaddr, need)) {
         *pa = softtlb_pa(cpu, vaddr);
         return LATA_MEM_OK;
@@ -169,6 +194,11 @@ static LataGuestMemStatus translate_one(LataMachine *m, CPUARMState *env,
                           &tr);
         if (r != ARM64_WALK_OK) {
             return walk_status(r);
+        }
+        if ((env->pstate & LATA_PSTATE_PAN) != 0 &&
+            (tr.el0_perm & need &
+             (ARM64_ACCESS_READ | ARM64_ACCESS_WRITE)) != 0) {
+            return LATA_MEM_FAULT_PERMISSION; /* PAN: do not fill the TLB */
         }
         softtlb_fill(cpu, vaddr, &tr);
         *pa = softtlb_pa(cpu, vaddr);

@@ -337,6 +337,16 @@ Arm64WalkResult arm64_walk_ex(const Arm64PagingMemory *memory,
                         out->desc = desc;
                         out->page_bits = leaf_bits;
                         out->perm = perm;
+                        /* What EL0 could do here, regardless of who is
+                         * asking: PAN's input (a mapping is EL0-accessible
+                         * when AP[2:1] grants EL0 the right). */
+                        out->el0_perm = 0;
+                        if (el0_readable) {
+                            out->el0_perm |= ARM64_ACCESS_READ;
+                        }
+                        if (el0_writable) {
+                            out->el0_perm |= ARM64_ACCESS_WRITE;
+                        }
                         return ARM64_WALK_OK;
                     }
                 }

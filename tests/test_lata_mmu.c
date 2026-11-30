@@ -66,6 +66,7 @@ static int failures;
 #define PTE_SH_INNER UINT64_C(0x300) /* SH bits [9:8] = 0b11 */  /* SH = 0b11 */
 #define PTE_AP_RW (UINT64_C(0) << 6)   /* EL1 rw, EL0 none */
 #define PTE_AP_RO (UINT64_C(2) << 6)   /* EL1 ro */
+#define PTE_AP_USER (UINT64_C(1) << 6) /* EL1 rw, EL0 rw (PAN's target) */
 #define PTE_ATTR_NORM (UINT64_C(4) << 2)
 /* This walker's leaf convention (pinned by test_arm64_paging): a 4 KiB page
  * at the last level carries desc&3 == 3. */
@@ -80,7 +81,7 @@ static uint64_t pa_of(LataMachine *m, uint64_t off)
 static uint64_t pt_bump; /* RAM offset of the next free page-table page */
 
 static void map_page(LataMachine *m, uint64_t l0, uint64_t va, uint64_t pa,
-                     bool ro)
+                     bool ro, bool user)
 {
     uint8_t *ram = m->sys.mem.ram;
     uint64_t idx[4];
@@ -111,6 +112,9 @@ static void map_page(LataMachine *m, uint64_t l0, uint64_t va, uint64_t pa,
     }
     desc = pa | PTE_TYPE_PAGE | PTE_AF | PTE_SH_INNER | PTE_ATTR_NORM |
            (ro ? PTE_AP_RO : PTE_AP_RW);
+    if (user) {
+        desc = (desc & ~(UINT64_C(3) << 6)) | PTE_AP_USER;
+    }
     {
         uint64_t off = (tables[3] - LATA_MACHINE_RAM_BASE) + 8u * idx[3];
 
@@ -159,9 +163,9 @@ int main(void)
     }
 
     /* ---- Build tables, write sysregs, enable ------------------------- */
-    map_page(m, l0, data_va, pa_of(m, 0x200000), false);
-    map_page(m, l0, ro_va, pa_of(m, 0x210000), true);
-    map_page(m, l0, code_va, pa_of(m, 0x220000), false);
+    map_page(m, l0, data_va, pa_of(m, 0x200000), false, false);
+    map_page(m, l0, ro_va, pa_of(m, 0x210000), true, false);
+    map_page(m, l0, code_va, pa_of(m, 0x220000), false, false);
 
     lata_machine_sysreg_write(m, 0, LATA_SYSREG_TTBR0_EL1, l0);
     lata_machine_sysreg_write(m, 0, LATA_SYSREG_TCR_EL1, TCR_CONFIG);
@@ -220,7 +224,7 @@ int main(void)
     {
         /* A guest-mapped PA outside RAM: the walk succeeds, the access
          * cannot land. */
-        map_page(m, l0, UINT64_C(0x40050000), UINT64_C(0x100000000), false);
+        map_page(m, l0, UINT64_C(0x40050000), UINT64_C(0x100000000), false, false);
         lata_machine_tlbi(m, 0, LATA_TLBI_VMALLE1, 0);
         CHECK(lata_guest_mem_probe(env, UINT64_C(0x40050000), 4,
                                    false, false) == LATA_MEM_FAULT_UNMAPPED,
@@ -235,7 +239,7 @@ int main(void)
         CHECK(lata_guest_mem_probe(env, edge, 8, false, false) ==
                   LATA_MEM_FAULT_TRANSLATION,
               "a cross-page span onto an unmapped page faults");
-        map_page(m, l0, data_va + 0x1000, pa_of(m, 0x230000), false);
+        map_page(m, l0, data_va + 0x1000, pa_of(m, 0x230000), false, false);
         lata_machine_tlbi(m, 0, LATA_TLBI_VMALLE1, 0);
         CHECK(lata_guest_mem_probe(env, edge, 8, false, false) == LATA_MEM_OK,
               "both pages mapped: the span probes OK");
@@ -243,7 +247,7 @@ int main(void)
 
     /* ---- TLBI: a remap becomes visible -------------------------------- */
     {
-        map_page(m, l0, data_va, pa_of(m, 0x240000), false); /* remap */
+        map_page(m, l0, data_va, pa_of(m, 0x240000), false, false); /* remap */
         lata_machine_tlbi(m, 0, LATA_TLBI_VAE1, data_va);
         ram[0x240000] = 0x99;
         CHECK(lata_guest_mem_load(env, data_va, 1, false, &val) ==
@@ -400,6 +404,32 @@ int main(void)
         ri = mmu_lookup(T_KEY(3, 3, 0, 0, 7));
         CHECK(ri != NULL && helper_get_cp_reg64(env, ri) == 0x4u,
               "MRS DCZID_EL0 reports BS=64, not prohibited");
+    }
+
+    /* ---- PAN: EL1 loses data access to EL0-accessible mappings -------- */
+    {
+        uint64_t user_va = UINT64_C(0x40060000);
+
+        map_page(m, l0, user_va, pa_of(m, 0x260000), false, true);
+        CHECK(lata_guest_mem_probe(env, user_va, 4, false, false) ==
+                  LATA_MEM_OK,
+              "an EL0-accessible page is writable without PAN");
+
+        env->pstate |= 1u << 23; /* PAN = 1 */
+        CHECK(lata_guest_mem_probe(env, user_va, 4, false, false) ==
+                  LATA_MEM_FAULT_PERMISSION,
+              "PAN denies the EL0-accessible page");
+        CHECK(lata_guest_mem_probe(env, data_va, 4, false, false) ==
+                  LATA_MEM_OK,
+              "PAN leaves plain EL1 mappings alone");
+        CHECK(lata_guest_mem_probe(env, ro_va, 4, false, false) ==
+                  LATA_MEM_OK,
+              "PAN leaves EL1-only RO reads alone");
+
+        env->pstate &= ~(1u << 23);
+        CHECK(lata_guest_mem_probe(env, user_va, 4, false, false) ==
+                  LATA_MEM_OK,
+              "PAN clear restores the access");
     }
 
     printf("checks %d failures %d\n", checks, failures);

@@ -1905,15 +1905,57 @@ static bool trans_AXFLAG(DisasContext *s)
     return true;
 }
 
+/* PSTATE bit read-modify-write for the MSR (immediate) group. The DAIF
+ * nibble is bits 9:6; PAN is bit 23 and UAO bit 25 (AArch64 PSTATE layout).
+ * The value lives in env->pstate; the MMU's permission path reads PAN from
+ * there at access time. */
+#define LATA_PSTATE_DAIF_MASK UINT32_C(0x3c0)
+#define LATA_PSTATE_PAN       (UINT32_C(1) << 23)
+#define LATA_PSTATE_UAO       (UINT32_C(1) << 25)
+
+static void lata_pstate_rmw(uint32_t set_mask, uint32_t clear_mask)
+{
+    IR2_OPND t = ra_alloc_itemp();
+
+    la_ld_w(t, env_ir2_opnd, offsetof(CPUARMState, pstate));
+    if (set_mask != 0) {
+        /* PAN/UAO sit above bit 12: la_ori's ui12 cannot carry them. */
+        IR2_OPND m = ra_alloc_itemp();
+
+        li_d(m, set_mask);
+        la_or(t, t, m);
+        free_alloc_gpr(m);
+    }
+    if (clear_mask != 0) {
+        /* la_andn, not la_andi: andi zero-extends and would clear the
+         * PSTATE bits above bit 11. */
+        IR2_OPND m = ra_alloc_itemp();
+
+        li_d(m, clear_mask);
+        la_andn(t, t, m);
+        free_alloc_gpr(m);
+    }
+    la_st_w(t, env_ir2_opnd, offsetof(CPUARMState, pstate));
+    free_alloc_gpr(t);
+}
+
 static bool trans_MSR_i_UAO(DisasContext *s)
 {
-    lata_unallocated_encoding(s);
+    arg_i *a = &(s->arg.f_i); /* imm = CRm: bit 0 is the value */
+    uint32_t v = a->imm & 1u;
+
+    lata_pstate_rmw(v ? LATA_PSTATE_UAO : 0,
+                    v ? 0 : LATA_PSTATE_UAO);
     return true;
 }
 
 static bool trans_MSR_i_PAN(DisasContext *s)
 {
-    lata_unallocated_encoding(s);
+    arg_i *a = &(s->arg.f_i);
+    uint32_t v = a->imm & 1u;
+
+    lata_pstate_rmw(v ? LATA_PSTATE_PAN : 0,
+                    v ? 0 : LATA_PSTATE_PAN);
     return true;
 }
 
@@ -1943,13 +1985,19 @@ static bool trans_MSR_i_TCO(DisasContext *s)
 
 static bool trans_MSR_i_DAIFSET(DisasContext *s)
 {
-    lata_unallocated_encoding(s);
+    arg_i *a = &(s->arg.f_i); /* imm = CRm: the DAIF nibble */
+    uint32_t mask = ((uint32_t)a->imm & 0xfu) << 6;
+
+    lata_pstate_rmw(mask, 0);
     return true;
 }
 
 static bool trans_MSR_i_DAIFCLEAR(DisasContext *s)
 {
-    lata_unallocated_encoding(s);
+    arg_i *a = &(s->arg.f_i);
+    uint32_t mask = ((uint32_t)a->imm & 0xfu) << 6;
+
+    lata_pstate_rmw(0, mask);
     return true;
 }
 

@@ -55,6 +55,7 @@ typedef struct Arm64Translation {
     uint64_t desc;       /* the leaf descriptor that produced it */
     uint32_t page_bits;  /* 12, 21 or 30 */
     uint32_t perm;       /* effective R/W/X rights, using the access-mask bits */
+    uint32_t el0_perm;   /* R/W the mapping grants EL0 (PAN's input) */
 } Arm64Translation;
 
 /*
