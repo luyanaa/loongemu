@@ -128,6 +128,17 @@ build/test_riscv_plic: tests/test_riscv_plic.c src/riscv_plic.c \
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I include \
 	      tests/test_riscv_plic.c src/riscv_plic.c src/mmio_bus.c -o $@
 
+# The kernelcache loader: Mach-O segments, fileset entries, entry pc, and the
+# chained-fixup walk.
+test-lata-kcache: build/test_lata_kcache
+	./build/test_lata_kcache
+
+build/test_lata_kcache: tests/test_lata_kcache.c src/lata_kcache.c \
+                        include/loongemu/lata_kcache.h
+	@mkdir -p build
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I include \
+	      tests/test_lata_kcache.c src/lata_kcache.c -o $@
+
 # The Apple device models behind the vmapple tree: AIC, watchdog, console.
 test-lata-apple: build/test_lata_apple
 	./build/test_lata_apple

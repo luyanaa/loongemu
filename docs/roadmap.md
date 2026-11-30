@@ -317,13 +317,26 @@ vmapple tree leaves the console node out unless the board passes a window
 (`uart_base != 0`): a tree that claims an unmodelled window makes the kernel's
 first ml_io_read a data abort, which is worse than naming no console.
 
+`src/lata_kcache.c` - the kernelcache loader: Mach-O parsing (segments,
+`MH_FILESET` entries, the entry pc from `LC_UNIXTHREAD`, the slide base),
+slide-0 segment placement (`base + (vmaddr - vmin)`) and the chained-fixup
+walk (page starts, `START_NONE`, the `START_MULTI` overflow lists, the
+per-page chain with its `next` field). Its tests are synthetic images, which
+is the only honest way to pin the mechanics: they say exactly which byte the
+walk must read, and a chain that leaves its page -- what a wrong `next` unit
+looks like -- fails there. Two honest limits are recorded in the file: the
+`next_unit` of the two Apple pointer formats is the field stated with least
+confidence, and `lata_kcache_chains_valid()` exists to catch it against a
+real kernelcache before a single pointer is rewritten; formats this loader
+does not model are refused rather than guessed.
+
 Wiring still to do - all of it in `src/lata_machine.c`, which currently
 carries unrelated work in progress: a Darwin profile for `build_dtb` (this
 tree instead of the SBSA one), `lata_machine_boot_kernel` entering with
 x0 = entry mode / x1 = boot_args instead of x0 = DTB, the AIC/wdt/console
-windows routed into the machine's MMIO decode, and the kernel image loader: a
-virtualized macOS kernel ships as a `MH_FILESET` kernelcache, not as the
-`ARMd` Image the SBSA path boots.
+windows routed into the machine's MMIO decode, and the loader call that
+places a kernelcache and applies its 1e6 fixups through the enumerated
+slots.
 
 Rest of the LATA route (unchanged items beyond the Linux slice):
 
