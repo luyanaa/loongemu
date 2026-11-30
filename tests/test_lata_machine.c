@@ -10,6 +10,16 @@
 #include <string.h>
 
 #include "loongemu/lata-machine.h"
+#include "lata-cpu-profile.h"
+
+/* Prototypes for the strong sysreg helpers: their compat declarations
+ * (exec/helper-proto.h) are unprototyped K&R stubs, which would make every
+ * call here return int. */
+typedef struct ARMCPRegInfo ARMCPRegInfo;
+uint64_t helper_get_cp_reg64(void *env, const ARMCPRegInfo *ri);
+const ARMCPRegInfo *helper_lookup_cp_reg(void *env, uint32_t key);
+void helper_set_cp_reg64(void *env, const ARMCPRegInfo *ri, uint64_t value);
+
 static int checks;
 static int failures;
 
@@ -341,12 +351,93 @@ static void scenario_cpu_on(void)
           "cpu_on: release addresses are 8 bytes apart");
 }
 
+/* The ID space a guest MRS sees: the armv8-base profile, read through the
+ * same helper path an emitted MRS takes (helper_lookup_cp_reg ->
+ * helper_get_cp_reg64). What is claimed must be what executes. */
+static void scenario_cpu_profile(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t op1, crn, crm, op2;
+        uint64_t want;
+    } ids[] = {
+        { "MIDR_EL1", 0, 0, 0, 0, LATA_PROFILE_MIDR_EL1 },
+        { "ID_AA64PFR0_EL1", 0, 0, 4, 0, LATA_PROFILE_ID_AA64PFR0_EL1 },
+        { "ID_AA64PFR1_EL1", 0, 0, 4, 1, LATA_PROFILE_ID_AA64PFR1_EL1 },
+        { "ID_AA64DFR0_EL1", 0, 0, 5, 0, LATA_PROFILE_ID_AA64DFR0_EL1 },
+        { "ID_AA64ISAR0_EL1", 0, 0, 6, 0, LATA_PROFILE_ID_AA64ISAR0_EL1 },
+        { "ID_AA64ISAR1_EL1", 0, 0, 6, 1, LATA_PROFILE_ID_AA64ISAR1_EL1 },
+        { "ID_AA64ISAR2_EL1", 0, 0, 6, 2, LATA_PROFILE_ID_AA64ISAR2_EL1 },
+        { "ID_AA64MMFR0_EL1", 0, 0, 7, 0, LATA_PROFILE_ID_AA64MMFR0_EL1 },
+        { "ID_AA64MMFR1_EL1", 0, 0, 7, 1, LATA_PROFILE_ID_AA64MMFR1_EL1 },
+        { "ID_AA64MMFR2_EL1", 0, 0, 7, 2, LATA_PROFILE_ID_AA64MMFR2_EL1 },
+        { "CTR_EL0", 3, 0, 0, 1, LATA_PROFILE_CTR_EL0 },
+        { "DCZID_EL0", 3, 0, 0, 7, LATA_PROFILE_DCZID_EL0 },
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+        uint32_t key = (uint32_t)LATA_SYS_KEY(3, ids[i].op1, ids[i].crn,
+                                              ids[i].crm, ids[i].op2);
+        const ARMCPRegInfo *ri =
+            helper_lookup_cp_reg(&machine.cpu[0].env, key);
+        char msg[64];
+
+        snprintf(msg, sizeof(msg), "profile: %s is registered", ids[i].name);
+        CHECK(ri != NULL, msg);
+        if (ri == NULL) {
+            continue;
+        }
+        snprintf(msg, sizeof(msg), "profile: %s reads the profile value",
+                 ids[i].name);
+        CHECK(helper_get_cp_reg64(&machine.cpu[0].env, ri) == ids[i].want,
+              msg);
+    }
+    /* MPIDR is per-vCPU: MP bit, Aff0 = hart id. */
+    CHECK(helper_get_cp_reg64(
+              &machine.cpu[0].env,
+              helper_lookup_cp_reg(&machine.cpu[0].env,
+                                   LATA_SYS_KEY(3, 0, 0, 0, 5))) ==
+              UINT64_C(0x80000000),
+          "profile: MPIDR_EL1 hart 0 has the MP bit and Aff0=0");
+    CHECK(helper_get_cp_reg64(
+              &machine.cpu[1].env,
+              helper_lookup_cp_reg(&machine.cpu[1].env,
+                                   LATA_SYS_KEY(3, 0, 0, 0, 5))) ==
+              UINT64_C(0x80000001),
+          "profile: MPIDR_EL1 hart 1 carries Aff0=1");
+    /* ID space writes are ignored (RES0 at EL1). */
+    {
+        uint32_t key = (uint32_t)LATA_SYS_KEY(3, 0, 0, 4, 0);
+        const ARMCPRegInfo *ri = helper_lookup_cp_reg(&machine.cpu[0].env,
+                                                      key);
+
+        helper_set_cp_reg64(&machine.cpu[0].env, ri, ~UINT64_C(0));
+        CHECK(helper_get_cp_reg64(&machine.cpu[0].env, ri) ==
+                  LATA_PROFILE_ID_AA64PFR0_EL1,
+              "profile: an ID register write is ignored");
+    }
+    /* A feature the profile does not advertise is not registered, so the
+     * guest's MRS falls through to the no-op read of zero. */
+    CHECK(helper_lookup_cp_reg(&machine.cpu[0].env,
+                               LATA_SYS_KEY(3, 0, 0, 4, 5)) == NULL,
+          "profile: ID_AA64SMFR0_EL1 (SME) is unregistered");
+    /* The profile aligns the encoder gates with what it advertises. */
+    {
+        extern bool lata_isa_optional_features;
+
+        CHECK(lata_isa_optional_features,
+              "profile: the encoder gates follow the advertised features");
+    }
+}
+
 int main(void)
 {
     CHECK(setup_machine() == 1, "machine: init, firmware, dtb, boot");
     CHECK(machine.ncpu == 2 && machine.booted, "machine: two CPUs booted");
     scenario_dtb();
     scenario_cpu_on();
+    scenario_cpu_profile();
     scenario_cooperative();
     scenario_threaded();
     scenario_timer();

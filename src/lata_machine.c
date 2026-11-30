@@ -5,6 +5,7 @@
 #include "loongemu/arm64_paging.h"
 #include "../target/arm/lata/include/lata-fdt.h"
 #include "../target/arm/lata/include/lata.h"
+#include "../target/arm/lata/include/lata-cpu-profile.h"
 
 /* ---- Hart sync (plain C11 atomics, hosted and freestanding) ---------- */
 
@@ -581,6 +582,9 @@ int lata_machine_init(LataMachine *m, uint8_t *ram, uint64_t ram_size,
     m->sys.exit_device.attached = true;
     m->ncpu = ncpu;
     m->boot_cpu = 0;
+    /* Align the translator's feature gates with the advertised profile
+     * before any guest TB is translated. */
+    lata_cpu_profile_apply();
     (void)work;
     (void)work_size;
     return 1;

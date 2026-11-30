@@ -184,20 +184,27 @@ Auditing LATA against that (source-verifiable gaps, in priority order):
 
 | priority | gap | evidence |
 |---|---|---|
-| P0 | **ID/CPU sysregs absent**: `g_sysreg_table` (sysreg-lookup.c, 29 entries) has no MIDR_EL1/MPIDR_EL1/ID_AA64PFR0/ISAR0/MMFR0 - MRS reads them as 0 via the NULL-reginfo no-op. MPIDR=0 on every hart duplicates CPU ids; MMFR0.PARange=0 tells the kernel 32-bit PA (it configured PA_BITS_48) | `grep MIDR sysreg-lookup.c` is empty |
+| RESOLVED | **ID/CPU sysregs absent**: `g_sysreg_table` (sysreg-lookup.c, 29 entries) has no MIDR_EL1/MPIDR_EL1/ID_AA64PFR0/ISAR0/MMFR0 - MRS reads them as 0 via the NULL-reginfo no-op. MPIDR=0 on every hart duplicates CPU ids; MMFR0.PARange=0 tells the kernel 32-bit PA (it configured PA_BITS_48) | fixed by the `armv8-base` profile: see next-round item 1 |
 | P0 | **IRQ injection missing**: `dispatch_once` (lata_machine.c:979) never converts GIC pending into a guest IRQ exception, and the loop has no WFI - the idle kernel would spin and the timer PPI would never preempt | no `take_exception(...IRQ)` outside the host-fault path |
 | P0 | **kernel-load API is a stub**: `lata_machine_load_kernel` places bytes at KERNEL_BASE but there is no initrd loading, no `/chosen/initrd-start/end`, and no boot entry that takes cmdline from DTB `bootargs` (the FDT hardcodes console strings) | no `initrd` hits in lata_machine.c |
 | P1 | **reservation is the host's LLbit**: LDXR/STXR lower to `la_ll/la_sc` (translate-a64.c:2864+); another vCPU's plain store does not break it - the guest's spinlocks corrupt under SMP | `grep la_ll translate-a64.c` |
 | P1 | **PSCI 0.2**: not implemented (no SMC conduit, no /psci node); spin-table covers bring-up but SYSTEM_OFF/RESET and CPU hotplug need PSCI | no `psci` in lata_machine.c |
-| P2 | MRS of absent registers returns 0 silently instead of UNDEFINED - acceptable while the profile says armv8.0 with everything absent, wrong once anything is advertised | helper_lookup_cp_reg returns NULL -> no-op |
+| P2 | MRS of absent registers returns 0 silently instead of UNDEFINED - now a documented profile decision: the ID table serves RES0 read-as-zero for everything the `armv8-base` profile does not advertise; non-ID unknown encodings still no-op | helper_lookup_cp_reg returns NULL -> no-op |
 | P2 | UEFI runtime layer (for SBBR): not started; the DT/EL1 boot path does not need it | - |
 
 Next round (one list, smallest bootable slice first):
 
-1. **CPU profile + ID sysregs** - a single `armv8-base` profile that synthesizes
-   MIDR/MPIDR (per-hart Aff0)/ID_AA64\* from one place; MMFR0 claims 48-bit PA,
-   TGran4 supported, everything else 0. This unblocks the kernel's early feature
-   detection and SMP cpu-id assignment.
+1. **CPU profile + ID sysregs** - DONE: the `armv8-base` profile lives in
+   `target/arm/lata/include/lata-cpu-profile.h`, served by the ID table in
+   `sysreg-lookup.c` (fieldoffset sentinel -2: read-only, writes ignored).
+   MIDR = Cortex-A53 r0p4, MPIDR per-hart Aff0, PFR0 claims A64 EL0/EL1 +
+   FP/ASIMD + GICv2, ISAR0 claims LSE/CRC32/RDM/DotProd, ISAR1 claims
+   DPB/LRCPC/SB, MMFR1 PAN, MMFR2 UAO, 4K granule + 48-bit PA; SVE/MTE/BTI/
+   crypto/AArch32/EL2 all NI. `lata_cpu_profile_apply()` (machine init) sets
+   `lata_isa_optional_features` so the encoder gates match the claims - the
+   review's item-7 incoherence (machines silently ran with the optional
+   gates off) is closed by construction. Asserted by `scenario_cpu_profile`
+   in test-lata-machine (67/0).
 2. **IRQ + WFI in the dispatch loop** - GIC pending (+enabled, +!DAIF.I) raises
    the EL1 IRQ vector at the block boundary; WFI parks until the timer PPI or
    an SGI. The timer already computes `irq_asserted` - wire it through.
@@ -205,9 +212,26 @@ Next round (one list, smallest bootable slice first):
    bootargs passed by the embedder instead of hardcoded; then aim the harness at
    `vmlinuz-virt` + `initramfs-virt` (Alpine netboot artifacts, 35 MB) and chase
    earlycon output as the first milestone.
-4. **Global reservation monitor** - move the exclusive state next to the machine's
-   memory so any other vCPU's store to the reserved word clears it; LL/SC stays
-   as the fast path only where provably safe.
+4. **Global reservation monitor (Stela-informed design)** - the reservation
+   becomes machine-owned state, not the host's LLbit:
+   - Per-machine `LataExclusiveMonitor`: reserved address + tag per vCPU,
+     status STORED/FAILED/CLEARED, mirroring Stela's `ExclusiveData`
+     (operation/order/shape/status/value[2], context/memory/exclusive.rs):
+     the monitor owns the outcome; a lowering publishes output only after
+     complete success.
+   - LDXR reserves the line; any other vCPU's plain store through the shared
+     mmu_access store path clears every reservation on that address; STXR
+     checks the monitor, never host LLbit.
+   - LSE RMW goes through one typed `MemoryOrder` (Relaxed/Acquire/Release/
+     AcqRel) with a single lowering point; odd-first-register CASP and the
+     reserved RMW opcodes 9..15 are reported unsupported, never silently
+     remapped (atomic.rs decode masks: CAS 0x3fa07c00/0x08a07c00, RMW
+     0x3f200c00/0x38200000; acquire = CAS bit22 / RMW bit23, release = CAS
+     bit15 / RMW bit22).
+   - LSE acquire is suppressed when the destination is ZR (Stela's
+     `acquires()`).
+   - Shared with LATM/LATR per the review; LL/SC stays a fast path only
+     where the monitor can prove the reserved line untouched.
 5. **PSCI 0.2 + conduit** - CPU_ON/OFF/AFFINITY_INFO/SYSTEM_OFF/RESET, hvc
    conduit, /psci node; switch the DTB enable-method to psci once it works.
 

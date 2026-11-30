@@ -151,7 +151,8 @@ build/test_lata_machine: tests/test_lata_machine.c src/lata_machine.c \
                          include/loongemu/lata_dispatch.h \
                          include/loongemu/lata_gic.h include/loongemu/lata_timer.h \
                          include/loongemu/tb_cache.h \
-                         target/arm/lata/include/lata-fdt.h
+                         target/arm/lata/include/lata-fdt.h \
+                         target/arm/lata/include/lata-cpu-profile.h
 	@mkdir -p build
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -pthread -I include \
 	      -Wno-unused-parameter -Wno-unused-function \
@@ -546,6 +547,7 @@ test-arm64-paging: build/test_arm64_paging
 # exercised through the translating guest mem-ops (data) and the fetch hook.
 build/test_lata_mmu: tests/test_lata_mmu.c src/lata_mmu.c src/lata_machine.c \
                      target/arm/lata/sysreg-lookup.c \
+                     target/arm/lata/include/lata-cpu-profile.h \
                      src/lata_dispatch.c src/lata_gic.c src/lata_timer.c \
                      src/tb_cache.c src/arm64_paging.c \
                      target/arm/lata/lata.c target/arm/lata/lata-fdt.c \

@@ -834,15 +834,8 @@ uint64_t lata_sysreg_read_hook(CPUARMState *env, const char *name)
     if (strncmp(name, "DC_", 3) == 0 || strncmp(name, "IC_", 3) == 0) {
         return 0; /* write-only encodings read as zero here */
     }
-    if (strcmp(name, "CTR_EL0") == 0) {
-        /* DIC|IDC (coherent I/D caches for the model) + 64-byte lines in
-         * both dimensions: DminLine = IminLine = 16 words = log2 4. */
-        return UINT64_C(0x30000404);
-    }
-    if (strcmp(name, "DCZID_EL0") == 0) {
-        /* BS=64 bytes (0b0100), Prohibited = 0. */
-        return 0x4u;
-    }
+    /* CTR_EL0 / DCZID_EL0 and the whole ID space are served by the
+     * armv8-base profile in sysreg-lookup.c (single source of truth). */
     return 0;
 }
 

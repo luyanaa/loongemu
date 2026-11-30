@@ -18,19 +18,68 @@
 #include "qemu/osdep.h"
 #include "target/arm/cpu.h"
 #include "cpregs.h"
+#include "lata-cpu-profile.h"
 
 #define LATA_WEAK __attribute__((weak))
 
-/* Same XOR form as ENCODE_AA64_CP_REG (target/arm/tcg/translate.h). */
-#define LATA_SYS_KEY(op0, op1, crn, crm, op2)                         \
-    ((int)(0) ^ ((crn) << 14) ^ ((crm) << 7) ^ ((op0) << 20) ^        \
-     ((op1) << 11) ^ ((op2) << 17))
+/* Defined weak in lata/runtime.c; lata_cpu_profile_apply() sets it from the
+ * profile and the ISA test toggles it per feature group. */
+extern bool lata_isa_optional_features;
 
 typedef struct LataSysRegEntry {
     int key;
     const char *name;
     int fieldoffset; /* < 0: a side-effect register, no field of its own */
 } LataSysRegEntry;
+
+/* ---- ID space: the armv8-base profile -----------------------------------
+ *
+ * Read-only, no side effects, no env field: served from the profile in
+ * lata-cpu-profile.h. Registers absent from this list read as zero when a
+ * guest MRS decodes them (RES0 for the profile), which is exactly what the
+ * not-implemented fields claim. */
+typedef struct LataIdRegEntry {
+    int key;
+    const char *name;
+    uint64_t value;
+} LataIdRegEntry;
+
+static const LataIdRegEntry g_id_reg_table[] = {
+    { LATA_SYS_KEY(3, 0, 0, 0, 0), "MIDR_EL1", LATA_PROFILE_MIDR_EL1 },
+    /* MPIDR is per-vCPU (Aff0 = hart id); the value here is unused, the
+     * reader special-cases the name. */
+    { LATA_SYS_KEY(3, 0, 0, 0, 5), "MPIDR_EL1", 0 },
+    { LATA_SYS_KEY(3, 0, 0, 0, 6), "REVIDR_EL1", 0 },
+    { LATA_SYS_KEY(3, 0, 0, 1, 0), "ID_PFR0_EL1", 0 },   /* no AArch32 */
+    { LATA_SYS_KEY(3, 0, 0, 1, 1), "ID_PFR1_EL1", 0 },
+    { LATA_SYS_KEY(3, 0, 0, 1, 2), "ID_DFR0_EL1", 0 },
+    { LATA_SYS_KEY(3, 0, 0, 4, 0), "ID_AA64PFR0_EL1",
+      LATA_PROFILE_ID_AA64PFR0_EL1 },
+    { LATA_SYS_KEY(3, 0, 0, 4, 1), "ID_AA64PFR1_EL1",
+      LATA_PROFILE_ID_AA64PFR1_EL1 },
+    { LATA_SYS_KEY(3, 0, 0, 4, 4), "ID_AA64ZFR0_EL1",
+      LATA_PROFILE_ID_AA64ZFR0_EL1 },
+    { LATA_SYS_KEY(3, 0, 0, 5, 0), "ID_AA64DFR0_EL1",
+      LATA_PROFILE_ID_AA64DFR0_EL1 },
+    { LATA_SYS_KEY(3, 0, 0, 5, 1), "ID_AA64DFR1_EL1",
+      LATA_PROFILE_ID_AA64DFR1_EL1 },
+    { LATA_SYS_KEY(3, 0, 0, 6, 0), "ID_AA64ISAR0_EL1",
+      LATA_PROFILE_ID_AA64ISAR0_EL1 },
+    { LATA_SYS_KEY(3, 0, 0, 6, 1), "ID_AA64ISAR1_EL1",
+      LATA_PROFILE_ID_AA64ISAR1_EL1 },
+    { LATA_SYS_KEY(3, 0, 0, 6, 2), "ID_AA64ISAR2_EL1",
+      LATA_PROFILE_ID_AA64ISAR2_EL1 },
+    { LATA_SYS_KEY(3, 0, 0, 7, 0), "ID_AA64MMFR0_EL1",
+      LATA_PROFILE_ID_AA64MMFR0_EL1 },
+    { LATA_SYS_KEY(3, 0, 0, 7, 1), "ID_AA64MMFR1_EL1",
+      LATA_PROFILE_ID_AA64MMFR1_EL1 },
+    { LATA_SYS_KEY(3, 0, 0, 7, 2), "ID_AA64MMFR2_EL1",
+      LATA_PROFILE_ID_AA64MMFR2_EL1 },
+    /* Cache geometry now lives here too, next to the ID registers it is
+     * probed with (was duplicated in the machine read hook). */
+    { LATA_SYS_KEY(3, 3, 0, 0, 1), "CTR_EL0", LATA_PROFILE_CTR_EL0 },
+    { LATA_SYS_KEY(3, 3, 0, 0, 7), "DCZID_EL0", LATA_PROFILE_DCZID_EL0 },
+};
 
 static const LataSysRegEntry g_sysreg_table[] = {
     { LATA_SYS_KEY(3, 0, 1, 0, 0), "SCTLR_EL1",
@@ -67,9 +116,6 @@ static const LataSysRegEntry g_sysreg_table[] = {
     { LATA_SYS_KEY(1, 3, 7, 10, 2), "DC_CVAP", -1 },
     { LATA_SYS_KEY(1, 3, 7, 11, 1), "DC_CVAU", -1 },
     { LATA_SYS_KEY(1, 3, 7, 14, 1), "DC_CIVAC", -1 },
-    /* Cache geometry. */
-    { LATA_SYS_KEY(3, 3, 0, 0, 1), "CTR_EL0", -1 },
-    { LATA_SYS_KEY(3, 3, 0, 0, 7), "DCZID_EL0", -1 },
 };
 
 /* Machine-layer side effects (weak no-ops without the machine). */
@@ -88,6 +134,34 @@ LATA_WEAK void lata_sysreg_write_hook(CPUARMState *env, const char *name,
     (void)value;
 }
 
+/* ---- the armv8-base profile ------------------------------------------- */
+
+uint64_t lata_cpu_profile_read_id(void *envp, const char *name)
+{
+    CPUARMState *env = envp;
+    size_t i;
+
+    /* MPIDR is per-vCPU: Aff0 carries the hart id, MP bit set. */
+    if (name != NULL && strcmp(name, "MPIDR_EL1") == 0) {
+        uint64_t hartid = env != NULL ? (uint64_t)env->hartid : 0;
+
+        return LATA_PROFILE_MPIDR_BASE | (hartid & UINT64_C(0xff));
+    }
+    for (i = 0; i < sizeof(g_id_reg_table) / sizeof(g_id_reg_table[0]); i++) {
+        if (strcmp(g_id_reg_table[i].name, name) == 0) {
+            return g_id_reg_table[i].value;
+        }
+    }
+    return 0; /* not advertised: RES0 for the profile */
+}
+
+void lata_cpu_profile_apply(void)
+{
+    /* The profile claims CRC32, RDM, DotProd and SB; the encoder gates
+     * (dc_isar_feature) must accept those encodings for the claim to hold. */
+    lata_isa_optional_features = true;
+}
+
 /* The translator calls this when its inline field path cannot serve the
  * register (readfn/writefn sentinel). Returns the reginfo the get/set
  * helpers dispatch on, or NULL for anything unregistered - which the
@@ -98,6 +172,19 @@ const ARMCPRegInfo *helper_lookup_cp_reg(CPUARMState *env, uint32_t key)
     size_t i;
 
     (void)env;
+    for (i = 0; i < sizeof(g_id_reg_table) / sizeof(g_id_reg_table[0]); i++) {
+        if (g_id_reg_table[i].key == (int)key) {
+            resolved.name = g_id_reg_table[i].name;
+            resolved.type = 0;
+            resolved.fieldoffset = LATA_SYSREG_FIELD_ID;
+            resolved.resetvalue = g_id_reg_table[i].value;
+            resolved.accessfn = NULL;
+            resolved.fgt = false;
+            resolved.readfn = NULL;
+            resolved.writefn = NULL;
+            return &resolved;
+        }
+    }
     for (i = 0; i < sizeof(g_sysreg_table) / sizeof(g_sysreg_table[0]);
          i++) {
         if (g_sysreg_table[i].key == (int)key) {
@@ -126,6 +213,10 @@ uint64_t helper_get_cp_reg64(CPUARMState *env, const ARMCPRegInfo *ri)
     if (ri->type & ARM_CP_CONST) {
         return ri->resetvalue;
     }
+    if (ri->fieldoffset == LATA_SYSREG_FIELD_ID) {
+        /* ID space: read-only, from the profile; MPIDR reads per-hart. */
+        return lata_cpu_profile_read_id(env, ri->name);
+    }
     if (ri->fieldoffset < 0) {
         /* A side-effect register: the hook decides (timer, TLBI read-as-0). */
         return lata_sysreg_read_hook(env, ri->name);
@@ -144,6 +235,9 @@ void helper_set_cp_reg64(CPUARMState *env, const ARMCPRegInfo *ri,
     }
     if (ri->type & (ARM_CP_NOP | ARM_CP_CONST)) {
         return; /* read-only in hardware */
+    }
+    if (ri->fieldoffset == LATA_SYSREG_FIELD_ID) {
+        return; /* ID space: RES0, writes ignored at this privilege */
     }
     if (ri->fieldoffset < 0) {
         lata_sysreg_write_hook(env, ri->name, value);
