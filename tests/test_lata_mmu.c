@@ -122,6 +122,50 @@ static void map_page(LataMachine *m, uint64_t l0, uint64_t va, uint64_t pa,
     }
 }
 
+/* Build a one-page 16 KiB-granule mapping: va -> pa. Three levels (L1..L3,
+ * 11 index bits each); every table must be granule-aligned, so the bump
+ * step is 0x4000 and table bases mask to 16 KiB. */
+static void map_page_16k(LataMachine *m, uint64_t l1, uint64_t va, uint64_t pa,
+                         bool ro, bool user)
+{
+    uint8_t *ram = m->sys.mem.ram;
+    uint64_t idx[3];
+    uint64_t desc;
+    uint64_t tables[3];
+    int level;
+
+    idx[0] = (va >> 36) & 0x7ffu;
+    idx[1] = (va >> 25) & 0x7ffu;
+    idx[2] = (va >> 14) & 0x7ffu;
+
+    tables[0] = l1;
+    for (level = 0; level < 2; level++) {
+        uint64_t off = (tables[level] - LATA_MACHINE_RAM_BASE) +
+                       8u * idx[level];
+        uint64_t d;
+
+        memcpy(&d, ram + off, 8);
+        if ((d & PTE_VALID) == 0) {
+            uint64_t next = LATA_MACHINE_RAM_BASE + pt_bump;
+
+            pt_bump += 0x4000u;
+            d = next | PTE_VALID | PTE_TABLE;
+            memcpy(ram + off, &d, 8);
+        }
+        tables[level + 1] = d & UINT64_C(0x000fffffffffc000);
+    }
+    desc = pa | PTE_TYPE_PAGE | PTE_AF | PTE_SH_INNER | PTE_ATTR_NORM |
+           (ro ? PTE_AP_RO : PTE_AP_RW);
+    if (user) {
+        desc = (desc & ~(UINT64_C(3) << 6)) | PTE_AP_USER;
+    }
+    {
+        uint64_t off = (tables[2] - LATA_MACHINE_RAM_BASE) + 8u * idx[2];
+
+        memcpy(ram + off, &desc, 8);
+    }
+}
+
 int main(void)
 {
     static uint8_t ram[4u << 20];
@@ -525,6 +569,68 @@ int main(void)
                   env, UINT64_C(0x100000000), 8, false, e0) ==
                   LATA_DIRECT_SPAN_REJECTED_DELTA,
               "MMU off: an out-of-RAM span is rejected");
+    }
+
+    /* ---- The 16 KiB granule (the Apple guest case) -------------------- */
+    {
+        const uint64_t va = UINT64_C(0x40060000);   /* 16 KiB aligned */
+        const uint64_t pa = pa_of(m, 0x300000);     /* 16 KiB aligned */
+        const uint64_t ro_va = UINT64_C(0x40070000);
+        const uint64_t l1 = pa_of(m, 0x310000);
+        uint64_t val16 = 0;
+
+        /* T0SZ = 17 -> 47-bit VA; TG0 = 0b10 -> 16 KiB: three levels, 11
+         * index bits each, granule-aligned tables (bump step 0x4000). */
+        pt_bump = 0x320000u;
+        map_page_16k(m, l1, va, pa, false, false);
+        map_page_16k(m, l1, ro_va, pa_of(m, 0x314000), true, false);
+
+        lata_machine_sysreg_write(m, 0, LATA_SYSREG_TTBR0_EL1, l1);
+        lata_machine_sysreg_write(m, 0, LATA_SYSREG_TCR_EL1,
+                                  17u | (UINT64_C(2) << 14));
+        lata_machine_sysreg_write(m, 0, LATA_SYSREG_SCTLR_EL1, 1u);
+
+        CHECK(lata_guest_mem_load(env, va, 8, false, &val16) == LATA_MEM_OK,
+              "a 16 KiB-mapped page loads");
+        CHECK(lata_guest_mem_load(env, va + 0x3000, 8, false, &val16) ==
+                  LATA_MEM_OK,
+              "a non-start sub-page of the same 16 KiB page loads");
+        CHECK(lata_guest_mem_load(env, va + 0x3ff8, 8, false, &val16) ==
+                  LATA_MEM_OK,
+              "the last 8 bytes of the 16 KiB page load");
+        CHECK(lata_guest_mem_load(env, va + 0x4000, 8, false, &val16) ==
+                  LATA_MEM_FAULT_TRANSLATION,
+              "the next 16 KiB page is not mapped");
+
+        CHECK(lata_guest_mem_store(env, va + 0x2008, 8,
+                                   UINT64_C(0xa1b2c3d4e5f60718)) ==
+                  LATA_MEM_OK,
+              "a store into a middle sub-page walks");
+        CHECK(ram[0x300000 + 0x2008] == 0x18 && ram[0x30000f + 0x2000] == 0xa1,
+              "the store landed at the 16 KiB leaf's PA");
+        CHECK(lata_guest_mem_load(env, va + 0x2008, 8, false, &val16) ==
+                  LATA_MEM_OK && val16 == UINT64_C(0xa1b2c3d4e5f60718),
+              "the store reads back through the SoftTLB");
+
+        CHECK(lata_guest_mem_store(env, ro_va + 0x2000, 4, 0) ==
+                  LATA_MEM_FAULT_PERMISSION,
+              "a RO 16 KiB page denies writes in every sub-page");
+        CHECK(lata_guest_mem_load(env, ro_va + 0x2000, 4, false, &val16) ==
+                  LATA_MEM_OK,
+              "a RO 16 KiB page still reads");
+
+        /* A TLBI drops the granule entries wholesale; the next access
+         * re-walks and still resolves. */
+        lata_machine_tlbi(m, 0, LATA_TLBI_VMALLE1, 0);
+        CHECK(lata_guest_mem_load(env, va + 0x3000, 8, false, &val16) ==
+                  LATA_MEM_OK,
+              "after a TLBI the 16 KiB page re-walks");
+
+        /* Restore the 4 KiB configuration for the direct-span checks that
+         * follow (they probe TCR-configured geometry). */
+        lata_machine_sysreg_write(m, 0, LATA_SYSREG_TTBR0_EL1, l0);
+        lata_machine_sysreg_write(m, 0, LATA_SYSREG_TCR_EL1, TCR_CONFIG);
+        lata_machine_sysreg_write(m, 0, LATA_SYSREG_SCTLR_EL1, 0);
     }
 
     printf("checks %d failures %d\n", checks, failures);

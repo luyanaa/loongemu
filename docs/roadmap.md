@@ -255,8 +255,23 @@ Next round (one list, smallest bootable slice first):
    conduit, /psci node; switch the DTB enable-method to psci once it works.
 
 Non-goals for that round: PCIe (kernel boots without a host bridge), SBSA
-watchdog, GICv3/ITS, UEFI runtime services (the DT boot path does not use them),
-16K/64K granules (Alpine is 4K).
+watchdog, GICv3/ITS, UEFI runtime services (the DT boot path does not use them).
+
+**16K/64K granules (2026, for macOS arm64 - landed, one gap left).** The
+Stage-1 walker takes the granule from TCR (each half its own field, reserved
+encodings rejected before the per-level arithmetic), the partial top level
+consumes its remainder bits, and output addresses are granule-aligned. The
+SoftTLB keys hits off the entry's own leaf (`page_bits` in the entry), so a
+16 KiB mapping is one entry per bucket rather than four 4 KiB masks. Two
+known gaps, recorded so they are not relearned:
+
+- `direct_span_admissible()` walks the span at 4 KiB and compares one delta
+  across chunks; within one 16 KiB leaf the delta varies per chunk, so every
+  coarse-leaf span is rejected and takes the checked path. The fix is a
+  second, granule-keyed probe array filled on the leaf's first touch.
+- `arm64_fault_status()` still reports level 0 / level 3 regardless of where
+  the walk stopped; the level has to thread out of the walk into the mem-ops
+  status vocabulary before the ISS can name it.
 
 Rest of the LATA route (unchanged items beyond the Linux slice):
 

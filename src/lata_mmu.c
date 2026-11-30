@@ -33,7 +33,17 @@
 static LataMachine *g_mmu_machine;
 
 /* Direct-mapped SoftTLB: one entry per hash bucket, tagged with the
- * generation so a TLBI invalidates wholesale without touching the array. */
+ * generation so a TLBI invalidates wholesale without touching the array.
+ *
+ * The entry carries the granule the walk reported (page_bits): masks key
+ * off the entry's own leaf size, so a 16 KiB macOS mapping covers its
+ * whole page in one entry and the 4 KiB SBSA path is byte-identical to
+ * before. Buckets still hash the 4 KiB page, so the sub-pages of one
+ * 16 KiB leaf hash apart and each fills its own copy -- correct for any
+ * granule, at four walks per 16 KiB page. A granule-keyed probe (one
+ * walk per leaf, and a direct-span fast path that composes with coarse
+ * leaves) is the follow-up; until then direct_span_admissible() below
+ * honestly declines 16 KiB spans because their per-4K deltas differ. */
 #define LATA_SOFTTLB_BUCKETS 256
 typedef struct LataSoftTlbEntry {
     uint64_t va_page;
@@ -41,6 +51,7 @@ typedef struct LataSoftTlbEntry {
     uint32_t perm;     /* effective R/W/X at fill time */
     uint32_t el0_perm; /* R/W the mapping grants EL0 (PAN's input) */
     uint32_t gen_lo;   /* low 32 bits of the generation at fill time */
+    uint32_t page_bits; /* the leaf granule: 12, 14, 16, or a block size */
 } LataSoftTlbEntry;
 
 static LataSoftTlbEntry g_softtlb[LATA_MACHINE_MAX_CPU][LATA_SOFTTLB_BUCKETS];
@@ -51,25 +62,32 @@ static uint32_t softtlb_gen(uint32_t cpu)
     return (uint32_t)g_softtlb_generation[cpu];
 }
 
+static uint32_t softtlb_bucket(uint64_t va)
+{
+    return (uint32_t)((va >> 12) % LATA_SOFTTLB_BUCKETS);
+}
+
 static void softtlb_fill(uint32_t cpu, uint64_t va, const Arm64Translation *tr)
 {
-    uint32_t bucket = (uint32_t)((va >> 12) % LATA_SOFTTLB_BUCKETS);
-    LataSoftTlbEntry *e = &g_softtlb[cpu][bucket];
+    LataSoftTlbEntry *e = &g_softtlb[cpu][softtlb_bucket(va)];
+    uint64_t page_mask = (UINT64_C(1) << tr->page_bits) - 1u;
 
-    e->va_page = va & ~(UINT64_C(0xfff));
-    e->pa_page = tr->pa & ~(UINT64_C(0xfff));
+    e->va_page = va & ~page_mask;
+    e->pa_page = tr->pa & ~page_mask;
     e->perm = tr->perm;
     e->el0_perm = tr->el0_perm;
     e->gen_lo = softtlb_gen(cpu);
+    e->page_bits = tr->page_bits;
 }
 
 /* 1 when the entry covers `va` with at least `need`, 0 otherwise. */
 static int softtlb_hit(uint32_t cpu, uint64_t va, uint32_t need)
 {
-    uint32_t bucket = (uint32_t)((va >> 12) % LATA_SOFTTLB_BUCKETS);
-    const LataSoftTlbEntry *e = &g_softtlb[cpu][bucket];
+    const LataSoftTlbEntry *e = &g_softtlb[cpu][softtlb_bucket(va)];
+    uint64_t page_mask = (UINT64_C(1) << e->page_bits) - 1u;
 
-    if (e->gen_lo != softtlb_gen(cpu) || e->va_page != (va & ~UINT64_C(0xfff))) {
+    if (e->gen_lo != softtlb_gen(cpu) ||
+        e->va_page != (va & ~page_mask)) {
         return 0;
     }
     return (e->perm & need) == need;
@@ -78,10 +96,11 @@ static int softtlb_hit(uint32_t cpu, uint64_t va, uint32_t need)
 /* The el0 rights of the entry covering `va`, or 0 when none is valid. */
 static uint32_t softtlb_el0_perm(uint32_t cpu, uint64_t va)
 {
-    uint32_t bucket = (uint32_t)((va >> 12) % LATA_SOFTTLB_BUCKETS);
-    const LataSoftTlbEntry *e = &g_softtlb[cpu][bucket];
+    const LataSoftTlbEntry *e = &g_softtlb[cpu][softtlb_bucket(va)];
+    uint64_t page_mask = (UINT64_C(1) << e->page_bits) - 1u;
 
-    if (e->gen_lo != softtlb_gen(cpu) || e->va_page != (va & ~UINT64_C(0xfff))) {
+    if (e->gen_lo != softtlb_gen(cpu) ||
+        e->va_page != (va & ~page_mask)) {
         return 0;
     }
     return e->el0_perm;
@@ -89,10 +108,9 @@ static uint32_t softtlb_el0_perm(uint32_t cpu, uint64_t va)
 
 static uint64_t softtlb_pa(uint32_t cpu, uint64_t va)
 {
-    uint32_t bucket = (uint32_t)((va >> 12) % LATA_SOFTTLB_BUCKETS);
-    const LataSoftTlbEntry *e = &g_softtlb[cpu][bucket];
+    const LataSoftTlbEntry *e = &g_softtlb[cpu][softtlb_bucket(va)];
 
-    return e->pa_page + (va & 0xfffu);
+    return e->pa_page + (va & ((UINT64_C(1) << e->page_bits) - 1u));
 }
 
 /* ---- The walker's memory callback: guest RAM through the board --------- */
