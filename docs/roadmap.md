@@ -294,14 +294,36 @@ landed as libraries with no board wired to them yet:
   `make test-lata-vmapple` builds the tree, walks it structurally and hands
   it to a real dtc.
 
+The board-side device models behind that tree (2026, landed as libraries):
+
+- `src/lata_aic.c` - the measured AIC3 shape: revision 10, 1280 lines over a
+  4096-slot capacity, banked SW set/clear, MASK_SET/MASK_CLR, a read-only
+  level bank and EVENT at 0x14a00 returning die 0 / hardware type 1. The
+  contract that differs from the GIC is the point: EVENT acknowledges and
+  auto-masks, MASK_CLR *completes* (there is no separate EOI), and that write
+  is the resample point -- a still-asserted line re-latches, a dropped one
+  stays quiet.
+- `src/lata_wdt.c` - the watchdog window. Three facts are measured (0x1000
+  bytes, drivers touch 0x10/0x14/0x1c, the 0x1c write disables); everything
+  else echoes what was written so a probing driver does not fault, and the
+  model never bites -- a bite here would be an artefact of the emulator's
+  clocks, not a guest bug.
+- `src/lata_console.c` - the byte ring both console paths feed (the PL011 the
+  SBSA kernel drives and any Apple window), lossy on purpose and counting
+  what it dropped.
+
+The dockchannel-uart register layout is *not* measured in our sources, so the
+vmapple tree leaves the console node out unless the board passes a window
+(`uart_base != 0`): a tree that claims an unmodelled window makes the kernel's
+first ml_io_read a data abort, which is worse than naming no console.
+
 Wiring still to do - all of it in `src/lata_machine.c`, which currently
 carries unrelated work in progress: a Darwin profile for `build_dtb` (this
 tree instead of the SBSA one), `lata_machine_boot_kernel` entering with
-x0 = entry mode / x1 = boot_args instead of x0 = DTB, and the kernel image
-loader: a virtualized macOS kernel ships as a `MH_FILESET` kernelcache,
-not as the `ARMd` Image the SBSA path boots.
-The board-side device models the tree describes (AIC, dockchannel-uart,
-watchdog) are the next round after that.
+x0 = entry mode / x1 = boot_args instead of x0 = DTB, the AIC/wdt/console
+windows routed into the machine's MMIO decode, and the kernel image loader: a
+virtualized macOS kernel ships as a `MH_FILESET` kernelcache, not as the
+`ARMd` Image the SBSA path boots.
 
 Rest of the LATA route (unchanged items beyond the Linux slice):
 

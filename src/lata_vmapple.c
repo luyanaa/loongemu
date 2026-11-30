@@ -155,18 +155,22 @@ bool lata_vmapple_build_dt(const LataVmappleConfig *cfg, uint8_t *buf,
 
     /* The console.  The kernel ml_io_maps every reg entry of this node, so
      * the window must be a modelled device: without it the first read of
-     * the UART registers is a data abort. */
-    {
+     * the UART registers is a data abort.  The dockchannel register layout is
+     * not measured in our sources, so a board with no model for it leaves
+     * uart_base at 0 and this node out -- a tree that claims an unmodelled
+     * window is worse than one that names no console. */
+    if (cfg->uart_base != 0u) {
         char name[48];
 
         unit_name(name, sizeof(name), "dockchannel-uart", cfg->uart_base);
         lata_fdt_begin_node(&fdt, name);
+        lata_fdt_prop_str(&fdt, "compatible", "apple,dockchannel-uart");
+        prop_reg(&fdt, cfg->uart_base, cfg->uart_size);
+        lata_fdt_prop_u32(&fdt, "interrupt-parent",
+                          LATA_VMAPPLE_AIC_PHANDLE);
+        lata_fdt_prop_u32(&fdt, "interrupts", cfg->uart_irq);
+        lata_fdt_end_node(&fdt);
     }
-    lata_fdt_prop_str(&fdt, "compatible", "apple,dockchannel-uart");
-    prop_reg(&fdt, cfg->uart_base, cfg->uart_size);
-    lata_fdt_prop_u32(&fdt, "interrupt-parent", LATA_VMAPPLE_AIC_PHANDLE);
-    lata_fdt_prop_u32(&fdt, "interrupts", cfg->uart_irq);
-    lata_fdt_end_node(&fdt);
 
     /* The watchdog: AppleARMWatchdogTimer::start writes WD0 even when the
      * command line disables it, so the window has to answer. */

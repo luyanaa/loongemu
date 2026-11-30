@@ -128,6 +128,19 @@ build/test_riscv_plic: tests/test_riscv_plic.c src/riscv_plic.c \
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I include \
 	      tests/test_riscv_plic.c src/riscv_plic.c src/mmio_bus.c -o $@
 
+# The Apple device models behind the vmapple tree: AIC, watchdog, console.
+test-lata-apple: build/test_lata_apple
+	./build/test_lata_apple
+
+build/test_lata_apple: tests/test_lata_apple.c src/lata_aic.c src/lata_wdt.c \
+                       src/lata_console.c include/loongemu/lata_aic.h \
+                       include/loongemu/lata_wdt.h \
+                       include/loongemu/lata_console.h
+	@mkdir -p build
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I include \
+	      tests/test_lata_apple.c src/lata_aic.c src/lata_wdt.c \
+	      src/lata_console.c -o $@
+
 # LATA vmapple boot contract: the Apple boot_args struct and the device tree
 # shape a Darwin kernel reads.  The tree is also handed to a real dtc when one
 # is installed, the same check the SBSA tree went through.

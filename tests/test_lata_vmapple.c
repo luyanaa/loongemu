@@ -405,6 +405,24 @@ static void check_dt(void)
               "the watchdog window is described");
     }
 
+    /* A board with no console model must not claim the window. */
+    {
+        LataVmappleConfig quiet = cfg0;
+
+        quiet.uart_base = 0u;
+        CHECK(lata_vmapple_build_dt(&quiet, dtb, sizeof(dtb), &size),
+              "a board without a console model still builds");
+        {
+            FdtView view;
+
+            CHECK(fdt_open(&view, dtb, size), "the quiet tree parses");
+            CHECK(find_prop(&view, "/arm-io/dockchannel-uart@0", "reg",
+                            NULL) == NULL &&
+                      child_count(&view, "/arm-io") == 2,
+                  "an unmodelled console window is left out, not faked");
+        }
+    }
+
     /* The configurations that are a guest-side panic are refused. */
     {
         LataVmappleConfig bad = cfg0;
