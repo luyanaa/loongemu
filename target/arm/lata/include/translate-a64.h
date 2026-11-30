@@ -14,10 +14,13 @@ void translate_aarch64_insn(DisasContext *s, CPUState *cpu);
 void get_last_info(TranslationBlock *tb, DisasContext *s);
 #endif
 
-/* Shared runtime direct-span admission used by scalar, NEON, and SVE lowering. */
-void lata_emit_direct_span_admission(IR2_OPND addr_reg, int64_t offset,
-                                     size_t size, bool is_write,
-                                     IR2_OPND admitted);
+/* Shared runtime direct-span admission used by scalar, NEON, and SVE lowering.
+ * Branches to `admitted` on success and returns an itemp holding the span's
+ * host displacement (host address = vaddr + delta) for the native accesses
+ * that follow on the admitted path; the caller frees it. */
+IR2_OPND lata_emit_direct_span_admission(IR2_OPND addr_reg, int64_t offset,
+                                         size_t size, bool is_write,
+                                         IR2_OPND admitted);
 
 static inline void assert_fp_access_checked(DisasContext *s)
 {

@@ -432,6 +432,101 @@ int main(void)
               "PAN clear restores the access");
     }
 
+    /* ---- The direct-span fast path ------------------------------------- */
+    {
+        const uint64_t user_va = UINT64_C(0x40060000);
+        const LataGuestMemOps *ops = lata_get_guest_mem_ops();
+        const LataGuestMemDirectPolicy *policy;
+        int64_t delta;
+        uint64_t e0;
+
+        CHECK(ops != NULL && ops->direct != NULL,
+              "the machine publishes a direct policy");
+        policy = ops->direct;
+        CHECK(lata_guest_mem_direct_available(),
+              "the direct path is available");
+
+        /* Mapping changes move the epoch. */
+        e0 = policy->epoch(env);
+        lata_machine_tlbi(m, 0, LATA_TLBI_VMALLE1, 0);
+        CHECK(policy->epoch(env) != e0, "a TLBI moves the direct epoch");
+
+        /* MMU on, identity mapping, page warm in the SoftTLB: admitted with
+         * the RAM delta; the native address lands in the ram array. */
+        CHECK(lata_guest_mem_probe(env, data_va, 8, false, false) ==
+                  LATA_MEM_OK,
+              "the page is warm");
+        e0 = policy->epoch(env);
+        delta = lata_guest_mem_direct_admit_delta(env, data_va, 8, false, e0);
+        CHECK(delta != LATA_DIRECT_SPAN_REJECTED_DELTA,
+              "a warm identity span is admitted");
+        {
+            uint8_t *host = (uint8_t *)(uintptr_t)(data_va + (uint64_t)delta);
+
+            *host = 0x77;
+            CHECK(ram[0x240000] == 0x77,
+                  "the direct host address lands in the ram array");
+        }
+
+        /* PAN vetoes the EL0-accessible page on the fast path: warm the
+         * page first (with PAN clear the checked access works), then flip
+         * PAN and watch admission reject it. */
+        CHECK(lata_guest_mem_probe(env, user_va, 8, false, false) ==
+                  LATA_MEM_OK,
+              "the user page warms with PAN clear");
+        env->pstate |= 1u << 23;
+        e0 = policy->epoch(env);
+        CHECK(lata_guest_mem_direct_admit_delta(env, user_va, 8, false, e0) ==
+                  LATA_DIRECT_SPAN_REJECTED_DELTA,
+              "PAN rejects the EL0-accessible span");
+        env->pstate &= ~(1u << 23);
+        e0 = policy->epoch(env);
+        CHECK(lata_guest_mem_direct_admit_delta(env, user_va, 8, false, e0) !=
+                  LATA_DIRECT_SPAN_REJECTED_DELTA,
+              "PAN clear re-admits the span");
+
+        /* A cold page (TLBI, no refill): rejected, not guessed. */
+        lata_machine_tlbi(m, 0, LATA_TLBI_VMALLE1, 0);
+        e0 = policy->epoch(env);
+        CHECK(lata_guest_mem_direct_admit_delta(env, data_va, 8, false, e0) ==
+                  LATA_DIRECT_SPAN_REJECTED_DELTA,
+              "a cold span is rejected");
+
+        /* Stale proof: the embedded epoch must match. */
+        CHECK(lata_guest_mem_probe(env, data_va, 8, false, false) ==
+                  LATA_MEM_OK,
+              "the page warms again");
+        e0 = policy->epoch(env);
+        lata_machine_tlbi(m, 0, LATA_TLBI_VMALLE1, 0);
+        CHECK(lata_guest_mem_probe(env, data_va, 8, false, false) ==
+                  LATA_MEM_OK,
+              "warm again under the new epoch");
+        CHECK(lata_guest_mem_direct_admit_delta(env, data_va, 8, false, e0) ==
+                  LATA_DIRECT_SPAN_REJECTED_DELTA,
+              "a stale epoch is rejected");
+
+        /* MMU off: RAM admitted, outside RAM rejected. */
+        lata_machine_sysreg_write(m, 0, LATA_SYSREG_SCTLR_EL1, 0);
+        e0 = policy->epoch(env);
+        delta = lata_guest_mem_direct_admit_delta(
+            env, LATA_MACHINE_RAM_BASE + 0x3000, 8, true, e0);
+        CHECK(delta != LATA_DIRECT_SPAN_REJECTED_DELTA,
+              "MMU off: a RAM span is admitted");
+        {
+            uint8_t *host =
+                (uint8_t *)(uintptr_t)(LATA_MACHINE_RAM_BASE + 0x3000 +
+                                       (uint64_t)delta);
+
+            *host = 0x5e;
+            CHECK(ram[0x3000] == 0x5e,
+                  "MMU off: the direct store lands in the ram array");
+        }
+        CHECK(lata_guest_mem_direct_admit_delta(
+                  env, UINT64_C(0x100000000), 8, false, e0) ==
+                  LATA_DIRECT_SPAN_REJECTED_DELTA,
+              "MMU off: an out-of-RAM span is rejected");
+    }
+
     printf("checks %d failures %d\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

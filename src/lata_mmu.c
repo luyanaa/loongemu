@@ -480,11 +480,127 @@ static LataGuestMemStatus mmu_store_bytes(CPUARMState *env, uint64_t vaddr,
     return LATA_MEM_OK;
 }
 
+/* ---- The direct-span policy: RAM windows ---------------------------------
+ *
+ * The fast path the lowering emits: one runtime admission call, then raw
+ * host loads/stores at `vaddr + delta`. Admissible spans:
+ *
+ *   - MMU off: any span fully inside the machine's RAM (identity);
+ *   - MMU on: every page of the span must sit in this CPU's SoftTLB with
+ *     the requested permission, the PAs must be contiguous, and PAN must
+ *     not deny the access (a PAN-denied span is rejected so the checked
+ *     path raises the precise permission fault).
+ *
+ * The epoch folds the SoftTLB generation with PAN/UAO, so any mapping or
+ * permission change invalidates proofs embedded in already-generated code.
+ */
+static int64_t g_direct_delta[LATA_MACHINE_MAX_CPU];
+
+static uint64_t direct_epoch(CPUARMState *env)
+{
+    uint64_t gen = 0;
+    uint32_t ps = 0;
+
+    if (env != NULL) {
+        if (env->hartid < LATA_MACHINE_MAX_CPU) {
+            gen = g_softtlb_generation[env->hartid];
+        }
+        ps = env->pstate;
+    }
+    return (gen << 2) | ((ps >> 23) & 1u) | (((ps >> 25) & 1u) << 1);
+}
+
+static bool span_in_ram(LataMachine *m, uint64_t vaddr, uint64_t size)
+{
+    return vaddr >= LATA_MACHINE_RAM_BASE &&
+           size <= m->sys.mem.ram_size &&
+           vaddr - LATA_MACHINE_RAM_BASE <= m->sys.mem.ram_size - size;
+}
+
+static bool direct_span_admissible(CPUARMState *env, uint64_t vaddr,
+                                   uint64_t size, bool is_write)
+{
+    LataMachine *m = g_mmu_machine;
+    uint32_t cpu;
+    uint32_t need;
+    bool pan;
+    uint64_t page;
+    uint64_t last_page;
+    int64_t delta0 = -1;
+
+    if (m == NULL || env == NULL || env->hartid >= m->ncpu || size == 0) {
+        return false;
+    }
+    cpu = env->hartid;
+    if ((env->sctlr_el1 & 1u) == 0) {
+        /* MMU off: identity into the RAM array; everything else is
+         * device/MMIO territory and stays on the checked path. */
+        if (!span_in_ram(m, vaddr, size)) {
+            return false;
+        }
+        g_direct_delta[cpu] = (int64_t)((uintptr_t)m->sys.mem.ram -
+                                        LATA_MACHINE_RAM_BASE);
+        return true;
+    }
+    need = is_write ? (ARM64_ACCESS_WRITE | ARM64_ACCESS_READ)
+                    : ARM64_ACCESS_READ;
+    pan = (env->pstate & LATA_PSTATE_PAN) != 0;
+    page = vaddr & ~UINT64_C(0xfff);
+    last_page = (vaddr + size - 1) & ~UINT64_C(0xfff);
+    delta0 = -1;
+    for (; ; page += 0x1000u) {
+        const LataSoftTlbEntry *e =
+            &g_softtlb[cpu][(uint32_t)((page >> 12) %
+                                       LATA_SOFTTLB_BUCKETS)];
+        int64_t delta;
+
+        if (e->gen_lo != softtlb_gen(cpu) || e->va_page != page) {
+            return false; /* cold page: the checked path fills the TLB */
+        }
+        if ((e->perm & need) != need) {
+            return false;
+        }
+        if (pan && (e->el0_perm & need &
+                    (ARM64_ACCESS_READ | ARM64_ACCESS_WRITE)) != 0) {
+            return false; /* the checked path raises the precise fault */
+        }
+        delta = (int64_t)(e->pa_page - page) +
+                (int64_t)((uintptr_t)m->sys.mem.ram -
+                          LATA_MACHINE_RAM_BASE);
+        if (delta0 == -1) {
+            delta0 = delta;
+        } else if (delta != delta0) {
+            return false; /* PA mapping not contiguous across the span */
+        }
+        if (page == last_page) {
+            break;
+        }
+    }
+    g_direct_delta[cpu] = delta0;
+    return true;
+}
+
+static uint64_t direct_host_offset(CPUARMState *env, uint64_t vaddr)
+{
+    (void)vaddr;
+
+    return (env != NULL && env->hartid < LATA_MACHINE_MAX_CPU)
+               ? (uint64_t)g_direct_delta[env->hartid]
+               : 0;
+}
+
+static const LataGuestMemDirectPolicy g_machine_direct_policy = {
+    .name = "lata-machine-ram",
+    .epoch = direct_epoch,
+    .span_admissible = direct_span_admissible,
+    .host_offset = direct_host_offset,
+};
+
 const LataGuestMemOps lata_machine_guest_mem_ops = {
     .probe = mmu_probe,
     .load = mmu_load,
     .store = mmu_store,
-    .direct = NULL, /* checked slow path only, for now */
+    .direct = &g_machine_direct_policy,
     .load_bytes = mmu_load_bytes,
     .store_bytes = mmu_store_bytes,
     .va_is_hpa_identity = false,

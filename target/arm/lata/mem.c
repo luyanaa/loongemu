@@ -302,14 +302,19 @@ uint64_t lata_guest_mem_direct_epoch(void)
     return policy->epoch(mapping_env());
 }
 
-bool lata_guest_mem_direct_admit(CPUARMState *env, uint64_t vaddr,
-                                 uint64_t size, bool is_write,
-                                 uint64_t translation_epoch)
+/*
+ * Runtime admission for one span. Returns the host displacement the emitted
+ * native accesses must add (host address = vaddr + delta), or
+ * LATA_DIRECT_SPAN_REJECTED_DELTA when the span is not admitted.
+ */
+int64_t lata_guest_mem_direct_admit_delta(CPUARMState *env, uint64_t vaddr,
+                                          uint64_t size, bool is_write,
+                                          uint64_t translation_epoch)
 {
     const LataGuestMemDirectPolicy *policy = direct_policy();
 
     if (policy == NULL || size == 0) {
-        return false;
+        return LATA_DIRECT_SPAN_REJECTED_DELTA;
     }
     /*
      * LATA's own fault-window instrumentation is part of the memory contract,
@@ -318,17 +323,32 @@ bool lata_guest_mem_direct_admit(CPUARMState *env, uint64_t vaddr,
      */
     if (env != NULL && (env->sve_ctrl.fault_region_count > 0 ||
                         env->sve_ctrl.fault_mem_limit != 0)) {
-        return false;
+        return LATA_DIRECT_SPAN_REJECTED_DELTA;
     }
     /* A span that wraps the address space cannot be one mapping. */
     if (vaddr + size < vaddr) {
-        return false;
+        return LATA_DIRECT_SPAN_REJECTED_DELTA;
     }
     /* Stale proof: any mapping/permission change since translation. */
     if (policy->epoch(env) != translation_epoch) {
-        return false;
+        return LATA_DIRECT_SPAN_REJECTED_DELTA;
     }
-    return policy->span_admissible(env, vaddr, size, is_write);
+    if (!policy->span_admissible(env, vaddr, size, is_write)) {
+        return LATA_DIRECT_SPAN_REJECTED_DELTA;
+    }
+    if (policy->host_offset == NULL) {
+        return 0; /* the host mapping sits at the guest VA */
+    }
+    return (int64_t)policy->host_offset(env, vaddr);
+}
+
+bool lata_guest_mem_direct_admit(CPUARMState *env, uint64_t vaddr,
+                                 uint64_t size, bool is_write,
+                                 uint64_t translation_epoch)
+{
+    return lata_guest_mem_direct_admit_delta(env, vaddr, size, is_write,
+                                             translation_epoch) !=
+           LATA_DIRECT_SPAN_REJECTED_DELTA;
 }
 
 bool lata_guest_mem_direct_span_admit(CPUARMState *env, uint64_t vaddr,
@@ -340,7 +360,16 @@ bool lata_guest_mem_direct_span_admit(CPUARMState *env, uint64_t vaddr,
                                                  translation_epoch);
 
     if (span != NULL) {
-        span->host_address = admitted ? vaddr : 0;
+        span->host_address = 0;
+        if (admitted) {
+            const LataGuestMemDirectPolicy *policy = direct_policy();
+
+            span->host_address = vaddr;
+            if (policy != NULL && policy->host_offset != NULL) {
+                span->host_address =
+                    vaddr + policy->host_offset(env, vaddr);
+            }
+        }
         span->span_size = size;
         span->mapping_epoch = translation_epoch;
         span->permissions = is_write ? LATA_MEM_PERM_WRITE

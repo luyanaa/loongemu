@@ -360,22 +360,22 @@ static bool lata_emit_guest_mem_load_pair(DisasContext *s, int rt0, int rt1,
                                           IR2_OPND addr_reg, int64_t off0,
                                           int64_t off1, size_t size,
                                           bool is_signed);
-void lata_emit_direct_span_admission(IR2_OPND addr_reg, int64_t offset,
-                                     size_t size, bool is_write,
-                                     IR2_OPND admitted);
 static void lata_emit_native_pair_store(DisasContext *s, IR2_OPND lo,
                                         IR2_OPND hi, IR2_OPND base,
-                                        int64_t disp, int dbytes);
+                                        IR2_OPND delta, int64_t disp,
+                                        int dbytes);
 static void lata_emit_native_pair_load(DisasContext *s, IR2_OPND lo,
                                        IR2_OPND hi, IR2_OPND base,
-                                       int64_t disp, int dbytes,
-                                       bool is_signed);
+                                       IR2_OPND delta, int64_t disp,
+                                       int dbytes, bool is_signed);
 static void lata_emit_native_vec_pair_store(DisasContext *s, IR2_OPND lo,
                                             IR2_OPND hi, IR2_OPND base,
-                                            int64_t disp, int dbytes);
+                                            IR2_OPND delta, int64_t disp,
+                                            int dbytes);
 static void lata_emit_native_vec_pair_load(DisasContext *s, IR2_OPND lo,
                                            IR2_OPND hi, IR2_OPND base,
-                                           int64_t disp, int dbytes);
+                                           IR2_OPND delta, int64_t disp,
+                                           int dbytes);
 
 static void lata_emit_guest_mem_probe(DisasContext *s, IR2_OPND addr_reg,
                                       int64_t offset, size_t size,
@@ -3543,16 +3543,19 @@ static bool trans_STP(DisasContext *s)
         {
             IR2_OPND admitted = ir2_opnd_new_type(IR2_OPND_LABEL);
             IR2_OPND done = ir2_opnd_new_type(IR2_OPND_LABEL);
+            IR2_OPND delta;
 
-            lata_emit_direct_span_admission(reg_n, disp,
-                                            (size_t)dbytes * 2u, true,
-                                            admitted);
+            delta = lata_emit_direct_span_admission(reg_n, disp,
+                                                    (size_t)dbytes * 2u, true,
+                                                    admitted);
             lata_emit_guest_mem_store_call(s, reg_t, reg_n, disp, (size_t)dbytes);
             lata_emit_guest_mem_store_call(s, reg_t2, reg_n, disp + dbytes,
                                            (size_t)dbytes);
             la_b(done);
             la_label(admitted);
-            lata_emit_native_pair_store(s, reg_t, reg_t2, reg_n, disp, dbytes);
+            lata_emit_native_pair_store(s, reg_t, reg_t2, reg_n, delta, disp,
+                                        dbytes);
+            ra_free_temp(delta);
             la_label(done);
         }
         else
@@ -3669,18 +3672,20 @@ static bool trans_LDP(DisasContext *s)
         {
             IR2_OPND admitted = ir2_opnd_new_type(IR2_OPND_LABEL);
             IR2_OPND done = ir2_opnd_new_type(IR2_OPND_LABEL);
+            IR2_OPND delta;
 
-            lata_emit_direct_span_admission(reg_n, disp,
-                                            (size_t)dbytes * 2u, false,
-                                            admitted);
+            delta = lata_emit_direct_span_admission(reg_n, disp,
+                                                    (size_t)dbytes * 2u, false,
+                                                    admitted);
             lata_emit_guest_mem_load_call(s, reg_t, reg_n, disp, (size_t)dbytes,
                                           a->sign != 0);
             lata_emit_guest_mem_load_call(s, reg_t2, reg_n, disp + dbytes,
                                           (size_t)dbytes, a->sign != 0);
             la_b(done);
             la_label(admitted);
-            lata_emit_native_pair_load(s, reg_t, reg_t2, reg_n, disp, dbytes,
-                                       a->sign != 0);
+            lata_emit_native_pair_load(s, reg_t, reg_t2, reg_n, delta, disp,
+                                       dbytes, a->sign != 0);
+            ra_free_temp(delta);
             la_label(done);
         }
         else
@@ -3855,10 +3860,11 @@ static bool trans_STP_v(DisasContext *s)
         {
             IR2_OPND admitted = ir2_opnd_new_type(IR2_OPND_LABEL);
             IR2_OPND done = ir2_opnd_new_type(IR2_OPND_LABEL);
+            IR2_OPND delta;
 
-            lata_emit_direct_span_admission(reg_n, disp,
-                                            (size_t)dbytes * 2u, true,
-                                            admitted);
+            delta = lata_emit_direct_span_admission(reg_n, disp,
+                                                    (size_t)dbytes * 2u, true,
+                                                    admitted);
             admitted_path = true;
             if (dbytes == 16)
             {
@@ -3879,8 +3885,9 @@ static bool trans_STP_v(DisasContext *s)
             }
             la_b(done);
             la_label(admitted);
-            lata_emit_native_vec_pair_store(s, vreg_t, vreg_t2, reg_n, disp,
-                                            dbytes);
+            lata_emit_native_vec_pair_store(s, vreg_t, vreg_t2, reg_n, delta,
+                                            disp, dbytes);
+            ra_free_temp(delta);
             la_label(done);
         }
         if (!admitted_path)
@@ -4018,10 +4025,11 @@ static bool trans_LDP_v(DisasContext *s)
         {
             IR2_OPND admitted = ir2_opnd_new_type(IR2_OPND_LABEL);
             IR2_OPND done = ir2_opnd_new_type(IR2_OPND_LABEL);
+            IR2_OPND delta;
 
-            lata_emit_direct_span_admission(reg_n, disp,
-                                            (size_t)dbytes * 2u, false,
-                                            admitted);
+            delta = lata_emit_direct_span_admission(reg_n, disp,
+                                                    (size_t)dbytes * 2u, false,
+                                                    admitted);
             admitted_path = true;
             if (dbytes == 16)
             {
@@ -4036,8 +4044,9 @@ static bool trans_LDP_v(DisasContext *s)
             }
             la_b(done);
             la_label(admitted);
-            lata_emit_native_vec_pair_load(s, vreg_t, vreg_t2, reg_n, disp,
-                                           dbytes);
+            lata_emit_native_vec_pair_load(s, vreg_t, vreg_t2, reg_n, delta,
+                                           disp, dbytes);
+            ra_free_temp(delta);
             la_label(done);
         }
         if (!admitted_path)
@@ -4481,12 +4490,20 @@ static bool lata_emit_guest_mem_load_pair(DisasContext *s, int rt0, int rt1,
  * NEON, and SVE lowering share this emitter and use provider-mediated
  * accesses when admission fails.
  */
-void lata_emit_direct_span_admission(IR2_OPND addr_reg, int64_t offset,
-                                     size_t size, bool is_write,
-                                     IR2_OPND admitted)
+/*
+ * Emits the runtime admission of one direct span and branches to `admitted`
+ * when the span is admitted. Returns an itemp holding the span's host
+ * displacement (host address = vaddr + delta) for the native accesses that
+ * follow on the admitted path; the caller must free it.
+ */
+IR2_OPND lata_emit_direct_span_admission(IR2_OPND addr_reg, int64_t offset,
+                                         size_t size, bool is_write,
+                                         IR2_OPND admitted)
 {
     lata_regcache_flush();
     IR2_OPND vaddr = ra_alloc_itemp();
+    IR2_OPND delta = ra_alloc_itemp();
+    IR2_OPND tmp = ra_alloc_itemp();
 
     li_d(vaddr, offset);
     la_add_d(vaddr, addr_reg, vaddr);
@@ -4503,9 +4520,9 @@ void lata_emit_direct_span_admission(IR2_OPND addr_reg, int64_t offset,
     li_d(a2_ir2_opnd, (int64_t)size);
     li_d(a3_ir2_opnd, is_write ? 1 : 0);
     li_d(a4_ir2_opnd, (int64_t)lata_guest_mem_direct_epoch());
-    li_d(t0_ir2_opnd, (int64_t)(uintptr_t)lata_guest_mem_direct_admit);
+    li_d(t0_ir2_opnd, (int64_t)(uintptr_t)lata_guest_mem_direct_admit_delta);
     la_jirl(ra_ir2_opnd, t0_ir2_opnd, 0);
-    la_mov64(t2_ir2_opnd, a0_ir2_opnd);
+    la_mov64(delta, a0_ir2_opnd);
     for (int i = 0; i <= 31; ++i) {
         if (arm_la_map[i] > 0) {
             la_ld_d(ir2_opnd_new(IR2_OPND_GPR, arm_la_map[i]), env_ir2_opnd,
@@ -4513,14 +4530,20 @@ void lata_emit_direct_span_admission(IR2_OPND addr_reg, int64_t offset,
         }
     }
     ra_free_temp(vaddr);
-    la_bnez(t2_ir2_opnd, admitted);
+    /* Admitted iff delta != the rejection marker. */
+    li_d(tmp, (int64_t)LATA_DIRECT_SPAN_REJECTED_DELTA);
+    la_xor(tmp, delta, tmp);
+    la_bnez(tmp, admitted);
+    ra_free_temp(tmp);
+    return delta;
 }
 
 /* Native SIMD load/store forms, shared by the identity path and the
  * run-time admitted span of a direct policy. */
 /* Native pair forms for a run-time admitted span. */
 static void lata_emit_native_pair_store(DisasContext *s, IR2_OPND lo, IR2_OPND hi,
-                                        IR2_OPND base, int64_t disp, int dbytes)
+                                        IR2_OPND base, IR2_OPND delta,
+                                        int64_t disp, int dbytes)
 {
     IR2_OPND addr = ra_alloc_itemp();
 
@@ -4530,6 +4553,7 @@ static void lata_emit_native_pair_store(DisasContext *s, IR2_OPND lo, IR2_OPND h
     } else {
         la_mov64(addr, base);
     }
+    la_add_d(addr, addr, delta);
     switch (dbytes) {
     case 4:
         la_st_w(lo, addr, 0);
@@ -4544,7 +4568,8 @@ static void lata_emit_native_pair_store(DisasContext *s, IR2_OPND lo, IR2_OPND h
 }
 
 static void lata_emit_native_pair_load(DisasContext *s, IR2_OPND lo, IR2_OPND hi,
-                                       IR2_OPND base, int64_t disp, int dbytes,
+                                       IR2_OPND base, IR2_OPND delta,
+                                       int64_t disp, int dbytes,
                                        bool is_signed)
 {
     IR2_OPND addr = ra_alloc_itemp();
@@ -4555,6 +4580,7 @@ static void lata_emit_native_pair_load(DisasContext *s, IR2_OPND lo, IR2_OPND hi
     } else {
         la_mov64(addr, base);
     }
+    la_add_d(addr, addr, delta);
     switch (dbytes) {
     case 4:
         if (is_signed) {
@@ -4576,7 +4602,8 @@ static void lata_emit_native_pair_load(DisasContext *s, IR2_OPND lo, IR2_OPND hi
 /* Native vector pair forms for a run-time admitted span. */
 static void lata_emit_native_vec_pair_store(DisasContext *s, IR2_OPND lo,
                                             IR2_OPND hi, IR2_OPND base,
-                                            int64_t disp, int dbytes)
+                                            IR2_OPND delta, int64_t disp,
+                                            int dbytes)
 {
     IR2_OPND addr = ra_alloc_itemp();
 
@@ -4586,6 +4613,7 @@ static void lata_emit_native_vec_pair_store(DisasContext *s, IR2_OPND lo,
     } else {
         la_mov64(addr, base);
     }
+    la_add_d(addr, addr, delta);
     switch (dbytes) {
     case 4:
         la_fst_s(lo, addr, 0);
@@ -4605,7 +4633,8 @@ static void lata_emit_native_vec_pair_store(DisasContext *s, IR2_OPND lo,
 
 static void lata_emit_native_vec_pair_load(DisasContext *s, IR2_OPND lo,
                                            IR2_OPND hi, IR2_OPND base,
-                                           int64_t disp, int dbytes)
+                                           IR2_OPND delta, int64_t disp,
+                                           int dbytes)
 {
     IR2_OPND addr = ra_alloc_itemp();
 
@@ -4615,6 +4644,7 @@ static void lata_emit_native_vec_pair_load(DisasContext *s, IR2_OPND lo,
     } else {
         la_mov64(addr, base);
     }
+    la_add_d(addr, addr, delta);
     switch (dbytes) {
     case 4:
         la_fld_s(lo, addr, 0);
@@ -4637,79 +4667,91 @@ static void lata_emit_native_vec_pair_load(DisasContext *s, IR2_OPND lo,
 }
 
 static void lata_emit_vec_native_load(DisasContext *s, IR2_OPND vreg_t,
-                                      IR2_OPND reg_n, uint64_t offset,
-                                      uint64_t sz)
+                                      IR2_OPND reg_n, IR2_OPND delta,
+                                      uint64_t offset, uint64_t sz)
 {
     IR2_OPND temp = ra_alloc_itemp();
+    /* The admitted span's host address: guest base + offset + delta. */
+    IR2_OPND addr = ra_alloc_itemp();
+
+    if (offset != 0) {
+        li_d(addr, (int64_t)offset);
+        la_add_d(addr, reg_n, addr);
+    } else {
+        la_mov64(addr, reg_n);
+    }
+    la_add_d(addr, addr, delta);
 
     switch (sz)
     {
     case 0:
         la_vxor_v(vreg_t, vreg_t, vreg_t);
-        la_ld_bu(temp, reg_n, offset);
+        la_ld_bu(temp, addr, 0);
         la_vinsgr2vr_b(vreg_t, temp, 0);
         break;
     case 1:
         la_vxor_v(vreg_t, vreg_t, vreg_t);
-        la_ld_hu(temp, reg_n, offset);
+        la_ld_hu(temp, addr, 0);
         la_vinsgr2vr_h(vreg_t, temp, 0);
         break;
     case 2:
-        la_fld_s(vreg_t, reg_n, offset);
+        la_fld_s(vreg_t, addr, 0);
         la_vand_v(vreg_t, vreg_t, fsmask_ir2_opnd);
         break;
     case 3:
-        la_fld_d(vreg_t, reg_n, offset);
+        la_fld_d(vreg_t, addr, 0);
         la_vinsgr2vr_d(vreg_t, zero_ir2_opnd, 1);
         break;
     case 4:
-        la_vld(vreg_t, reg_n, offset);
+        la_vld(vreg_t, addr, 0);
         break;
     default:
         lata_unallocated_encoding(s);
         break;
     }
     free_alloc_gpr(temp);
+    ra_free_temp(addr);
 }
 
 static void lata_emit_vec_native_store(DisasContext *s, IR2_OPND vreg_t,
-                                       IR2_OPND reg_n, uint64_t offset,
-                                       uint64_t sz)
+                                       IR2_OPND reg_n, IR2_OPND delta,
+                                       uint64_t offset, uint64_t sz)
 {
     IR2_OPND temp = ra_alloc_itemp();
+    /* The admitted span's host address: guest base + offset + delta. */
+    IR2_OPND addr = ra_alloc_itemp();
+
+    if (offset != 0) {
+        li_d(addr, (int64_t)offset);
+        la_add_d(addr, reg_n, addr);
+    } else {
+        la_mov64(addr, reg_n);
+    }
+    la_add_d(addr, addr, delta);
 
     switch (sz)
     {
     case 0:
-        if (offset) {
-            la_addi_d(temp, reg_n, offset);
-            la_vstelm_b(vreg_t, temp, 0, 0);
-        } else {
-            la_vstelm_b(vreg_t, reg_n, 0, 0);
-        }
+        la_vstelm_b(vreg_t, addr, 0, 0);
         break;
     case 1:
-        if (offset) {
-            la_addi_d(temp, reg_n, offset);
-            la_vstelm_h(vreg_t, temp, 0, 0);
-        } else {
-            la_vstelm_h(vreg_t, reg_n, 0, 0);
-        }
+        la_vstelm_h(vreg_t, addr, 0, 0);
         break;
     case 2:
-        la_fst_s(vreg_t, reg_n, offset);
+        la_fst_s(vreg_t, addr, 0);
         break;
     case 3:
-        la_fst_d(vreg_t, reg_n, offset);
+        la_fst_d(vreg_t, addr, 0);
         break;
     case 4:
-        la_vst(vreg_t, reg_n, offset);
+        la_vst(vreg_t, addr, 0);
         break;
     default:
         lata_unallocated_encoding(s);
         break;
     }
     free_alloc_gpr(temp);
+    ra_free_temp(addr);
 }
 
 static void assist_trans_STR_i(DisasContext *s, IR2_OPND *reg_t, IR2_OPND *reg_n, uint64_t offset, uint64_t sz)
@@ -4721,20 +4763,35 @@ static void assist_trans_STR_i(DisasContext *s, IR2_OPND *reg_t, IR2_OPND *reg_n
         {
             IR2_OPND admitted = ir2_opnd_new_type(IR2_OPND_LABEL);
             IR2_OPND done = ir2_opnd_new_type(IR2_OPND_LABEL);
+            IR2_OPND delta;
 
-            lata_emit_direct_span_admission(*reg_n, (int64_t)offset,
-                                            (size_t)1u << sz, true, admitted);
+            delta = lata_emit_direct_span_admission(*reg_n, (int64_t)offset,
+                                                    (size_t)1u << sz, true,
+                                                    admitted);
             lata_emit_guest_mem_store_call(s, *reg_t, *reg_n, (int64_t)offset,
                                            (size_t)1u << sz);
             la_b(done);
             la_label(admitted);
-            switch (sz)
             {
-            case 0: la_st_b(*reg_t, *reg_n, offset); break;
-            case 1: la_st_h(*reg_t, *reg_n, offset); break;
-            case 2: la_st_w(*reg_t, *reg_n, offset); break;
-            default: la_st_d(*reg_t, *reg_n, offset); break;
+                IR2_OPND addr = ra_alloc_itemp();
+
+                if (offset != 0) {
+                    li_d(addr, (int64_t)offset);
+                    la_add_d(addr, *reg_n, addr);
+                } else {
+                    la_mov64(addr, *reg_n);
+                }
+                la_add_d(addr, addr, delta);
+                switch (sz)
+                {
+                case 0: la_st_b(*reg_t, addr, 0); break;
+                case 1: la_st_h(*reg_t, addr, 0); break;
+                case 2: la_st_w(*reg_t, addr, 0); break;
+                default: la_st_d(*reg_t, addr, 0); break;
+                }
+                ra_free_temp(addr);
             }
+            ra_free_temp(delta);
             la_label(done);
             return;
         }
@@ -4853,23 +4910,38 @@ static void assist_trans_LDR_i(DisasContext *s, IR2_OPND *reg_t, IR2_OPND *reg_n
         {
             IR2_OPND admitted = ir2_opnd_new_type(IR2_OPND_LABEL);
             IR2_OPND done = ir2_opnd_new_type(IR2_OPND_LABEL);
+            IR2_OPND delta;
 
-            lata_emit_direct_span_admission(*reg_n, (int64_t)offset,
-                                            (size_t)1u << sz, false, admitted);
+            delta = lata_emit_direct_span_admission(*reg_n, (int64_t)offset,
+                                                    (size_t)1u << sz, false,
+                                                    admitted);
             lata_emit_guest_mem_load_call(s, *reg_t, *reg_n, (int64_t)offset,
                                           (size_t)1u << sz, sign != 0);
             la_b(done);
             la_label(admitted);
-            switch (sz)
             {
-            case 0: sign ? la_ld_b(*reg_t, *reg_n, offset)
-                         : la_ld_bu(*reg_t, *reg_n, offset); break;
-            case 1: sign ? la_ld_h(*reg_t, *reg_n, offset)
-                         : la_ld_hu(*reg_t, *reg_n, offset); break;
-            case 2: sign ? la_ld_w(*reg_t, *reg_n, offset)
-                         : la_ld_wu(*reg_t, *reg_n, offset); break;
-            default: la_ld_d(*reg_t, *reg_n, offset); break;
+                IR2_OPND addr = ra_alloc_itemp();
+
+                if (offset != 0) {
+                    li_d(addr, (int64_t)offset);
+                    la_add_d(addr, *reg_n, addr);
+                } else {
+                    la_mov64(addr, *reg_n);
+                }
+                la_add_d(addr, addr, delta);
+                switch (sz)
+                {
+                case 0: sign ? la_ld_b(*reg_t, addr, 0)
+                             : la_ld_bu(*reg_t, addr, 0); break;
+                case 1: sign ? la_ld_h(*reg_t, addr, 0)
+                             : la_ld_hu(*reg_t, addr, 0); break;
+                case 2: sign ? la_ld_w(*reg_t, addr, 0)
+                             : la_ld_wu(*reg_t, addr, 0); break;
+                default: la_ld_d(*reg_t, addr, 0); break;
+                }
+                ra_free_temp(addr);
             }
+            ra_free_temp(delta);
             la_label(done);
             return;
         }
@@ -5033,14 +5105,17 @@ static void assist_trans_STR_v_i(DisasContext *s, IR2_OPND *vreg_t, IR2_OPND *re
         {
             IR2_OPND admitted = ir2_opnd_new_type(IR2_OPND_LABEL);
             IR2_OPND done = ir2_opnd_new_type(IR2_OPND_LABEL);
+            IR2_OPND delta;
 
-            lata_emit_direct_span_admission(*reg_n, (int64_t)offset,
-                                            (size_t)1u << sz, true, admitted);
+            delta = lata_emit_direct_span_admission(*reg_n, (int64_t)offset,
+                                                    (size_t)1u << sz, true,
+                                                    admitted);
             lata_emit_guest_mem_store_bulk(s, *vreg_t, *reg_n, (int64_t)offset,
                                            (size_t)1u << sz);
             la_b(done);
             la_label(admitted);
-            lata_emit_vec_native_store(s, *vreg_t, *reg_n, offset, sz);
+            lata_emit_vec_native_store(s, *vreg_t, *reg_n, delta, offset, sz);
+            ra_free_temp(delta);
             la_label(done);
             return;
         }
@@ -5049,7 +5124,8 @@ static void assist_trans_STR_v_i(DisasContext *s, IR2_OPND *vreg_t, IR2_OPND *re
         return;
     }
     lata_emit_guest_mem_probe(s, *reg_n, (int64_t)offset, (size_t)1u << sz, true, vreg_t);
-    lata_emit_vec_native_store(s, *vreg_t, *reg_n, offset, sz);
+    /* No policy: the identity environment's host address is the guest VA. */
+    lata_emit_vec_native_store(s, *vreg_t, *reg_n, zero_ir2_opnd, offset, sz);
 }
 
 static bool trans_STR_v_i(DisasContext *s)
@@ -5119,14 +5195,17 @@ static void assist_trans_LDR_v_i(DisasContext *s, IR2_OPND *vreg_t, IR2_OPND *re
         {
             IR2_OPND admitted = ir2_opnd_new_type(IR2_OPND_LABEL);
             IR2_OPND done = ir2_opnd_new_type(IR2_OPND_LABEL);
+            IR2_OPND delta;
 
-            lata_emit_direct_span_admission(*reg_n, (int64_t)offset,
-                                            (size_t)1u << sz, false, admitted);
+            delta = lata_emit_direct_span_admission(*reg_n, (int64_t)offset,
+                                                    (size_t)1u << sz, false,
+                                                    admitted);
             lata_emit_guest_mem_load_bulk(s, *vreg_t, *reg_n, (int64_t)offset,
                                           (size_t)1u << sz);
             la_b(done);
             la_label(admitted);
-            lata_emit_vec_native_load(s, *vreg_t, *reg_n, offset, sz);
+            lata_emit_vec_native_load(s, *vreg_t, *reg_n, delta, offset, sz);
+            ra_free_temp(delta);
             la_label(done);
             return;
         }
@@ -5135,7 +5214,8 @@ static void assist_trans_LDR_v_i(DisasContext *s, IR2_OPND *vreg_t, IR2_OPND *re
         return;
     }
     lata_emit_guest_mem_probe(s, *reg_n, (int64_t)offset, (size_t)1u << sz, false, NULL);
-    lata_emit_vec_native_load(s, *vreg_t, *reg_n, offset, sz);
+    /* No policy: the identity environment's host address is the guest VA. */
+    lata_emit_vec_native_load(s, *vreg_t, *reg_n, zero_ir2_opnd, offset, sz);
 }
 
 static bool trans_LDR_v_i(DisasContext *s)

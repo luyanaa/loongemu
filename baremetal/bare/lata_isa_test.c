@@ -3037,6 +3037,52 @@ static const LataGuestMemOps prov_no_identity_ops = {
     .va_is_hpa_identity = false,
 };
 
+/* DirectSpan end-to-end fixture: the admitted window sits 2 MiB above the
+ * real buffer, so a generated native access lands in the buffer only when
+ * the emitter adds the admission helper's host delta. */
+static uint8_t span_buf[4096] __attribute__((aligned(4096)));
+static uint64_t span_window; /* guest VA of span_buf+0x200000, set at use */
+
+static uint64_t span_epoch(CPUARMState *env)
+{
+    (void)env;
+    return 1;
+}
+
+static bool span_admissible(CPUARMState *env, uint64_t vaddr, uint64_t size,
+                            bool is_write)
+{
+    (void)env;
+    (void)is_write;
+    return vaddr >= span_window &&
+           vaddr - span_window < sizeof(span_buf) &&
+           size <= sizeof(span_buf) - (vaddr - span_window);
+}
+
+static uint64_t span_host_offset(CPUARMState *env, uint64_t vaddr)
+{
+    (void)env;
+    (void)vaddr;
+    return (uint64_t)(uintptr_t)span_buf - span_window;
+}
+
+static const LataGuestMemDirectPolicy span_policy = {
+    .name = "isa-span-test",
+    .epoch = span_epoch,
+    .span_admissible = span_admissible,
+    .host_offset = span_host_offset,
+};
+
+static LataGuestMemOps span_ops_storage;
+
+static const LataGuestMemOps *span_test_ops(void)
+{
+    span_ops_storage = lata_default_guest_mem_ops;
+    span_ops_storage.direct = &span_policy;
+    span_ops_storage.va_is_hpa_identity = false;
+    return &span_ops_storage;
+}
+
 static void enable_fpe_sxe_asxe(void)
 {
     uint64_t euen = (1u << 0) | (1u << 1) | (1u << 2);
@@ -8303,6 +8349,48 @@ cun_probe_done:;
               1, "MSR i PAN/UAO/DAIFSET/DAIFCLEAR decode and run");
         check(env.pstate, (uint32_t)(UINT32_C(1) << 25 | 0x280),
               "PSTATE ends with UAO set, PAN clear, DAIF=0x280");
+    }
+
+    /*
+     * DirectSpan end to end: a policy provider with a nonzero host offset.
+     * The guest window sits 2 MiB above the real buffer, so a generated
+     * native store/load lands in the buffer only when the emitter adds the
+     * admission helper's delta. The block materializes the window address,
+     * stores, loads back; both halves are pinned.
+     */
+    {
+        static uint32_t span_block[16] __attribute__((aligned(16)));
+        const LataGuestMemOps *saved_ops = lata_get_guest_mem_ops();
+        const uint64_t guest_target =
+            (uint64_t)(uintptr_t)span_buf + UINT64_C(0x200000) + 0x100;
+        uint64_t v = guest_target;
+        int n = 0;
+        int sh;
+
+        span_window = (uint64_t)(uintptr_t)span_buf + UINT64_C(0x200000);
+        lata_set_guest_mem_ops(span_test_ops());
+        check(lata_guest_mem_direct_available(), 1,
+              "the span-test policy installs");
+
+        /* movz/movk x1 = guest_target */
+        span_block[n++] = 0xd2800000u | (uint32_t)(((v >> 0) & 0xffffu) << 5) | 1u;
+        for (sh = 16; sh < 64; sh += 16) {
+            span_block[n++] = 0xf2800000u |
+                              (uint32_t)(((uint64_t)(sh / 16)) << 21) |
+                              (uint32_t)(((v >> sh) & 0xffffu) << 5) | 1u;
+        }
+        span_block[n++] = 0xd29579a2u; /* movz x2, #0xabcd */
+        span_block[n++] = 0xf9000022u; /* str x2, [x1] */
+        span_block[n++] = 0xf9400023u; /* ldr x3, [x1] */
+        for (size_t i = 0; i < sizeof(env); ++i) ((uint8_t *)&env)[i] = 0;
+        check(sve_run_a64_tb(span_block, n, 128, 0x0fu, false,
+                             "direct-span store/load"),
+              1, "STR/LDR run through the direct-span policy");
+        check(read_le32(span_buf + 0x100), 0xabcdu,
+              "the native store landed in the real buffer");
+        check(env.xregs[3], UINT64_C(0xabcd),
+              "the native load read it back");
+        lata_set_guest_mem_ops(saved_ops);
     }
 
     /*

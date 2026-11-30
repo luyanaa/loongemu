@@ -43,6 +43,13 @@ typedef struct LataGuestMemDirectPolicy {
      * be cheap and side-effect free (it runs on the hot path). */
     bool (*span_admissible)(CPUARMState *env, uint64_t vaddr, uint64_t size,
                             bool is_write);
+    /*
+     * Host displacement of an admitted span: the native accesses run at
+     * `vaddr + host_offset(env, vaddr)`. NULL means 0 - the provider's host
+     * mapping really does sit at the guest VA (the bare-metal harness).
+     * Called only after span_admissible said yes; must be cheap.
+     */
+    uint64_t (*host_offset)(CPUARMState *env, uint64_t vaddr);
 } LataGuestMemDirectPolicy;
 typedef enum {
     LATA_MEM_OK = 0,
@@ -138,6 +145,14 @@ uint64_t lata_guest_mem_direct_epoch(void);
 bool lata_guest_mem_direct_admit(CPUARMState *env, uint64_t vaddr,
                                  uint64_t size, bool is_write,
                                  uint64_t translation_epoch);
+
+/* The host displacement the admission emitter needs: an admitted span is
+ * accessed at `vaddr + delta`. Returns LATA_DIRECT_SPAN_REJECTED_DELTA when
+ * the span is not admitted (the caller must take the checked path). */
+#define LATA_DIRECT_SPAN_REJECTED_DELTA ((int64_t)INT64_MIN)
+int64_t lata_guest_mem_direct_admit_delta(CPUARMState *env, uint64_t vaddr,
+                                          uint64_t size, bool is_write,
+                                          uint64_t translation_epoch);
 
 /* Apply runtime admission and record its result. A rejected span is not itself
  * an architectural fault; the caller must execute the checked access using
