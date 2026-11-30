@@ -2239,6 +2239,39 @@ static const ARMCPRegInfo lata_cntp_cval_reginfo = {
     .writefn = lata_sysreg_via_helper,
 };
 
+/* Cache maintenance: write-only encodings whose Rt holds the VA (IALLU
+ * ignores Rt). The machine's write hook gives DC ZVA its zero-fill and the
+ * IC forms their SMC-epoch bump; DC CVAC/CVAP/CVAU/CIVAC are no-ops on a
+ * coherent model. Reads answer zero (the architecturally UNDEF direction). */
+#define LATA_CACHE_REGINFO(nm)                                       \
+    static const ARMCPRegInfo lata_cache_##nm##_reginfo = {          \
+        .name = #nm,                                                 \
+        .type = 0,                                                   \
+        .readfn = lata_sysreg_via_helper,                            \
+        .writefn = lata_sysreg_via_helper,                           \
+    }
+
+LATA_CACHE_REGINFO(DC_ZVA);
+LATA_CACHE_REGINFO(IC_IVAU);
+LATA_CACHE_REGINFO(IC_IALLU);
+LATA_CACHE_REGINFO(DC_CVAC);
+LATA_CACHE_REGINFO(DC_CVAP);
+LATA_CACHE_REGINFO(DC_CVAU);
+LATA_CACHE_REGINFO(DC_CIVAC);
+
+/* Cache geometry reads (Linux's boot-time line-size discovery). */
+static const ARMCPRegInfo lata_ctr_reginfo = {
+    .name = "CTR_EL0",
+    .type = 0,
+    .readfn = lata_sysreg_via_helper,
+};
+
+static const ARMCPRegInfo lata_dczid_reginfo = {
+    .name = "DCZID_EL0",
+    .type = 0,
+    .readfn = lata_sysreg_via_helper,
+};
+
 static const ARMCPRegInfo lata_fpsr_reginfo = {
     .name = "FPSR",
     .type = 0,
@@ -2253,6 +2286,29 @@ static const ARMCPRegInfo *lata_local_sysreg(unsigned op0, unsigned op1,
      * collides with ELR_EL1 (0x330000 both ways).
      * op0=1 is the SYS class the TLBI encodings fall into (bits 20:19 = 01;
      * MSR/MRS registers are op0=3). */
+    if (op0 == 1 && crn == 7) {
+        /* Cache maintenance: DC ZVA / IC IVAU / IALLU / DC C[IV]A[PU]. */
+        if (op1 == 3 && crm == 4 && op2 == 1) {
+            return &lata_cache_DC_ZVA_reginfo;
+        }
+        if (op1 == 3 && crm == 5 && op2 == 1) {
+            return &lata_cache_IC_IVAU_reginfo;
+        }
+        if (op1 == 0 && crm == 5 && op2 == 0) {
+            return &lata_cache_IC_IALLU_reginfo;
+        }
+        if (op1 == 3 && crm == 10 && op2 <= 2) {
+            return (op2 == 1) ? &lata_cache_DC_CVAC_reginfo
+                              : &lata_cache_DC_CVAP_reginfo;
+        }
+        if (op1 == 3 && crm == 11 && op2 == 1) {
+            return &lata_cache_DC_CVAU_reginfo;
+        }
+        if (op1 == 3 && crm == 14 && op2 == 1) {
+            return &lata_cache_DC_CIVAC_reginfo;
+        }
+        return NULL;
+    }
     if (op0 == 1) {
         if (op1 == 0 && crn == 8 && (crm == 7 || crm == 3)) {
             switch (op2) {
@@ -2316,6 +2372,16 @@ static const ARMCPRegInfo *lata_local_sysreg(unsigned op0, unsigned op1,
     }
     if (op1 == 0 && crn == 10 && crm == 2 && op2 == 0) {
         return &lata_mair_reginfo;
+    }
+    /* Cache geometry: CTR_EL0 and DCZID_EL0. */
+    if (op1 == 3 && crn == 0 && crm == 0) {
+        if (op2 == 1) {
+            return &lata_ctr_reginfo;
+        }
+        if (op2 == 7) {
+            return &lata_dczid_reginfo;
+        }
+        return NULL;
     }
     /* Generic timer (EL0/EL1 physical timer; the counter is shared). */
     if (op1 == 3 && crn == 14) {

@@ -333,6 +333,75 @@ int main(void)
               "TLBI reads as zero and is routed");
     }
 
+    /* ---- Cache maintenance through the hooks ------------------------- */
+    {
+        const ARMCPRegInfo *ri;
+        uint8_t pat[64];
+        uint64_t word = 0;
+
+        /* DC ZVA: zero one 64-byte line through the guest MMU, leaving the
+         * neighbours alone. data_va maps to RAM+0x200000; the line at
+         * data_va+0x40 sits inside the mapped page (64-byte lines never
+         * cross a 4 KiB boundary). */
+        ri = mmu_lookup(T_KEY(1, 3, 7, 4, 1));
+        CHECK(ri != NULL && strcmp(ri->name, "DC_ZVA") == 0,
+              "lookup resolves DC_ZVA");
+        memset(pat, 0xa5, sizeof(pat));
+        CHECK(lata_guest_mem_store(env, data_va + 0x40, 64,
+                                   0xa5a5a5a5a5a5a5a5ull) == LATA_MEM_OK,
+              "the ZVA target line is written");
+        CHECK(lata_guest_mem_load(env, data_va, 4, false, &word) ==
+                  LATA_MEM_OK &&
+              word != 0,
+              "the neighbour line holds data");
+        helper_set_cp_reg64(env, ri, data_va + 0x7f); /* misaligned */
+        for (unsigned i = 0; i < 64; i += 8) {
+            CHECK(lata_guest_mem_load(env, data_va + 0x40 + i, 8, false,
+                                      &word) == LATA_MEM_OK &&
+                      word == 0,
+                  "DC ZVA zeroed the line");
+        }
+        CHECK(lata_guest_mem_load(env, data_va, 4, false, &word) ==
+                  LATA_MEM_OK &&
+              word != 0,
+              "DC ZVA left the neighbour line alone");
+
+        /* IC IVAU / IC IALLU: the SMC epoch moves; DC CIVAC does not. */
+        ri = mmu_lookup(T_KEY(1, 3, 7, 5, 1));
+        CHECK(ri != NULL && strcmp(ri->name, "IC_IVAU") == 0,
+              "lookup resolves IC_IVAU");
+        {
+            uint64_t e0 = lata_machine_smc_epoch();
+
+            helper_set_cp_reg64(env, ri, data_va);
+            CHECK(lata_machine_smc_epoch() == e0 + 1,
+                  "IC IVAU bumps the SMC epoch");
+            ri = mmu_lookup(T_KEY(1, 0, 7, 5, 0));
+            CHECK(ri != NULL && strcmp(ri->name, "IC_IALLU") == 0,
+                  "lookup resolves IC_IALLU");
+            helper_set_cp_reg64(env, ri, 0);
+            CHECK(lata_machine_smc_epoch() == e0 + 2,
+                  "IC IALLU bumps the SMC epoch");
+            ri = mmu_lookup(T_KEY(1, 3, 7, 14, 1));
+            CHECK(ri != NULL && strcmp(ri->name, "DC_CIVAC") == 0,
+                  "lookup resolves DC_CIVAC");
+            helper_set_cp_reg64(env, ri, data_va);
+            CHECK(lata_machine_smc_epoch() == e0 + 2,
+                  "DC CIVAC is a no-op on the coherent model");
+            CHECK(helper_get_cp_reg64(env, ri) == 0,
+                  "cache ops read as zero");
+        }
+
+        /* Cache geometry. */
+        ri = mmu_lookup(T_KEY(3, 3, 0, 0, 1));
+        CHECK(ri != NULL && helper_get_cp_reg64(env, ri) ==
+                                UINT64_C(0x30000404),
+              "MRS CTR_EL0 reports DIC|IDC and 64-byte lines");
+        ri = mmu_lookup(T_KEY(3, 3, 0, 0, 7));
+        CHECK(ri != NULL && helper_get_cp_reg64(env, ri) == 0x4u,
+              "MRS DCZID_EL0 reports BS=64, not prohibited");
+    }
+
     printf("checks %d failures %d\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

@@ -81,6 +81,15 @@ static bool drv_halt(void *opaque)
     return opaque != NULL && ((LataMachine *)opaque)->exit_request != 0;
 }
 
+/* The guest's code-change epoch, served to the dispatcher's SMC query: the
+ * machine's IC IVAU/IALLU hook bumps it, the next dispatch drops its
+ * caches. */
+static uint64_t drv_smc_epoch(void *opaque)
+{
+    (void)opaque;
+    return lata_machine_smc_epoch();
+}
+
 /* bind: point the translate context at the hart that is about to run. */
 static void drv_bind(void *opaque, CPUARMState *env)
 {
@@ -303,6 +312,8 @@ int kmain(void)
     /* Build the ops table for the installed dispatcher: translate = the real
      * pipeline (target_disasm -> ... -> bounded assemble), enter = the
      * generated stubs, halt = the machine's exit request. */
+    drv_tctx.smc_epoch = drv_smc_epoch;
+    drv_tctx.query_opaque = &m;
     drv_ops = lata_translate_ops(&drv_tctx, drv_halt, NULL);
     /* Wrap the adapter's enter with the exit-marker routing: the driver
      * polls the shared page after every TB and routes the machine's exit

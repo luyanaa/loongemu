@@ -506,6 +506,24 @@ uint32_t lata_guest_ldl(uint64_t addr)
 }
 #endif /* LATA_MACHINE_NO_FETCH_HOOK */
 
+/* ---- Cache maintenance: DC ZVA, IC IVAU/IALLU ---------------------------
+ *
+ * The guest code-change epoch: the IC IVAU/IALLU hooks bump it and the
+ * embedder's translate context feeds it to the dispatcher as smc_epoch, so
+ * the next dispatch drops the TB cache and arena (the wholesale
+ * invalidation is deliberate - a per-VA span drop needs the TB range
+ * index, which does not exist yet).
+ */
+static volatile uint64_t g_machine_smc_epoch;
+
+uint64_t lata_machine_smc_epoch(void)
+{
+    return __atomic_load_n(&g_machine_smc_epoch, __ATOMIC_ACQUIRE);
+}
+
+/* ZVA's line: what DCZID_EL0 advertises (BS=64 bytes). */
+#define LATA_DC_ZVA_LINE 64u
+
 /* ---- MRS/MSR side effects: the machine's sysreg hooks -------------------
  *
  * The core (target/arm/lata/sysreg-lookup.c) implements the strong
@@ -546,6 +564,18 @@ uint64_t lata_sysreg_read_hook(CPUARMState *env, const char *name)
     if (strncmp(name, "TLBI_", 5) == 0) {
         return 0; /* write-only encodings read as zero here */
     }
+    if (strncmp(name, "DC_", 3) == 0 || strncmp(name, "IC_", 3) == 0) {
+        return 0; /* write-only encodings read as zero here */
+    }
+    if (strcmp(name, "CTR_EL0") == 0) {
+        /* DIC|IDC (coherent I/D caches for the model) + 64-byte lines in
+         * both dimensions: DminLine = IminLine = 16 words = log2 4. */
+        return UINT64_C(0x30000404);
+    }
+    if (strcmp(name, "DCZID_EL0") == 0) {
+        /* BS=64 bytes (0b0100), Prohibited = 0. */
+        return 0x4u;
+    }
     return 0;
 }
 
@@ -577,6 +607,39 @@ void lata_sysreg_write_hook(CPUARMState *env, const char *name, uint64_t value)
     if (strcmp(name, "TLBI_ASIDE1") == 0 ||
         strcmp(name, "TLBI_ASIDE1IS") == 0) {
         lata_machine_tlbi(m, env->hartid, LATA_TLBI_ASIDE1, value);
+        return;
+    }
+    /* Cache maintenance. */
+    if (strcmp(name, "DC_ZVA") == 0) {
+        CPUARMState *e = env;
+        uint64_t va = value & ~(uint64_t)(LATA_DC_ZVA_LINE - 1);
+        uint32_t i;
+
+        /* Zero the line through the guest MMU, 8 bytes at a time (the
+         * checked path; a line may span two pages). */
+        for (i = 0; i < LATA_DC_ZVA_LINE; i += 8) {
+            uint64_t host = 0;
+
+            if (mmu_access(m, e, e->hartid, va + i, 8, true, false,
+                           &host) == LATA_MEM_OK) {
+                memset((void *)(uintptr_t)host, 0, 8);
+            } else {
+                /* DC ZVA faults like a store when the VA is not writable;
+                 * the checked path reported it - drop the rest of the
+                 * line rather than guessing at partial effects. */
+                break;
+            }
+        }
+        return;
+    }
+    if (strcmp(name, "IC_IVAU") == 0 || strcmp(name, "IC_IALLU") == 0) {
+        /* Guest instruction patch: the SMC epoch moves, the dispatcher
+         * drops its caches before the next TB. */
+        __atomic_add_fetch(&g_machine_smc_epoch, 1, __ATOMIC_ACQ_REL);
+        return;
+    }
+    /* DC CVAC/CVAP/CVAU/CIVAC: coherent model, nothing to do. */
+    if (strncmp(name, "DC_C", 4) == 0) {
         return;
     }
     {

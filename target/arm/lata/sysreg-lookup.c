@@ -59,6 +59,17 @@ static const LataSysRegEntry g_sysreg_table[] = {
     { LATA_SYS_KEY(3, 3, 14, 2, 0), "CNTP_TVAL_EL0", -1 },
     { LATA_SYS_KEY(3, 3, 14, 2, 1), "CNTP_CTL_EL0", -1 },
     { LATA_SYS_KEY(3, 3, 14, 2, 2), "CNTP_CVAL_EL0", -1 },
+    /* Cache maintenance (op0=1 class; Rt carries the VA, IALLU ignores it). */
+    { LATA_SYS_KEY(1, 3, 7, 4, 1), "DC_ZVA", -1 },
+    { LATA_SYS_KEY(1, 3, 7, 5, 1), "IC_IVAU", -1 },
+    { LATA_SYS_KEY(1, 0, 7, 5, 0), "IC_IALLU", -1 },
+    { LATA_SYS_KEY(1, 3, 7, 10, 1), "DC_CVAC", -1 },
+    { LATA_SYS_KEY(1, 3, 7, 10, 2), "DC_CVAP", -1 },
+    { LATA_SYS_KEY(1, 3, 7, 11, 1), "DC_CVAU", -1 },
+    { LATA_SYS_KEY(1, 3, 7, 14, 1), "DC_CIVAC", -1 },
+    /* Cache geometry. */
+    { LATA_SYS_KEY(3, 3, 0, 0, 1), "CTR_EL0", -1 },
+    { LATA_SYS_KEY(3, 3, 0, 0, 7), "DCZID_EL0", -1 },
 };
 
 /* Machine-layer side effects (weak no-ops without the machine). */

@@ -8260,6 +8260,24 @@ cun_probe_done:;
         latx_bare_uart_puts("lata-isa: mmu-sysreg cntfrq begin\n");
         check(sve_run_a64_tb(mmu_cntfrq, 1, 128, 0x0fu, false, "CNTFRQ"),
               1, "MRS CNTFRQ_EL0 decodes and runs");
+        /* Cache maintenance: the encodings decode and route through the
+         * helper hooks. Without the machine layer the hooks are the weak
+         * no-ops, so only the decode is asserted here (the machine's DC ZVA
+         * zero-fill and IC SMC-epoch bump are covered in tests/test_lata_mmu.c). */
+        static uint32_t cache_ops[] __attribute__((aligned(16))) = {
+            0xd2820081u, /* movz x1, #0x1004 */
+            0xd50b7421u, /* dc zva, x1 */
+            0xd50b7521u, /* ic ivau, x1 */
+            0xd508751fu, /* ic iallu */
+            0xd50b7e21u, /* dc civac, x1 */
+            0xd53b0022u, /* mrs x2, ctr_el0 */
+            0xd53b00e3u, /* mrs x3, dczid_el0 */
+        };
+        for (size_t i = 0; i < sizeof(env); ++i) ((uint8_t *)&env)[i] = 0;
+        latx_bare_uart_puts("lata-isa: cache-ops begin\n");
+        check(sve_run_a64_tb(cache_ops, 7, 128, 0x0fu, false,
+                             "cache maintenance"),
+              1, "DC ZVA / IC IVAU / IALLU / CIVAC / CTR / DCZID decode");
     }
 
     /*

@@ -329,6 +329,10 @@ uint64_t lata_machine_sysreg_read(LataMachine *m, uint32_t cpu,
 /* A TLBI from CPU `cpu`: drops the SoftTLB entries the operation names. */
 void lata_machine_tlbi(LataMachine *m, uint32_t cpu, LataTlbiOp op,
                        uint64_t arg);
+/* The guest code-change epoch: the machine's IC IVAU/IALLU hook bumps it.
+ * Feed it to the dispatcher's smc_epoch query (the embedder's translate
+ * context) so a guest instruction patch drops the TB cache. */
+uint64_t lata_machine_smc_epoch(void);
 /* Route the machine's guest memory through the Stage-1 walker: the checked
  * mem-ops become translating (MMU off = identity, as before) and the guest
  * fetch hook walks too. Call once after init, before dispatching. */
