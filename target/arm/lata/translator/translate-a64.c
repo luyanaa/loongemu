@@ -1725,7 +1725,33 @@ static bool trans_BLRA(DisasContext *s)
 
 static bool trans_ERET(DisasContext *s)
 {
-    lata_unallocated_encoding(s);
+    IR2_OPND t = ra_alloc_itemp();
+
+    /* ERET at EL1: pc = ELR_EL1, PSTATE = SPSR_EL1, TB ends (NORETURN).
+     * This is the head.S EL2->EL1 drop's return path - without it the
+     * primary boot dies on an UNDEF at the drop's ERET. The ELR/SPSR
+     * offsets sit far past SI12 (after the SVE storage), so the env
+     * address materializes, the same pattern the reginfo field path
+     * uses; pc and PSTATE stay within reach.
+     *
+     * The block MUST still exit explicitly: DISAS_NORETURN only means "no
+     * next-block link", the emitted code itself has to branch to the exit
+     * stub. Without it the native execution fell off the TB's end into
+     * whatever bytes the arena held next - the boot ran the wrong code
+     * from that point on and wedged in a page-table clean loop. The
+     * exception emitter (lata_emit_exception_with_syndrome) is the
+     * reference pattern: helper work, then lata_gen_exit_tb_ret_0. */
+    li_d(t, offsetof(CPUARMState, elr_el1));
+    la_add_d(t, env_ir2_opnd, t);
+    la_ld_d(t, t, 0);
+    la_st_d(t, env_ir2_opnd, env_offset_pc());
+    li_d(t, offsetof(CPUARMState, spsr_el1));
+    la_add_d(t, env_ir2_opnd, t);
+    la_ld_w(t, t, 0);
+    la_st_w(t, env_ir2_opnd, env_offset_PSTATE());
+    free_alloc_gpr(t);
+    lata_gen_exit_tb_ret_0(s);
+    s->base->is_jmp = DISAS_NORETURN;
     return true;
 }
 
@@ -1885,7 +1911,12 @@ static bool trans_DSB_DMB(DisasContext *s)
 
 static bool trans_ISB(DisasContext *s)
 {
-    lata_unallocated_encoding(s);
+    /* ISB: context synchronization. End the TB so the next block translates
+     * with the post-barrier state (an MMU-on or vector-base change inside
+     * this block must be visible to the next translation). head.S's boot
+     * sequences are built around this. */
+    lata_gen_mb();
+    gen_goto_tb(s, 0, 4);
     return true;
 }
 
@@ -2495,10 +2526,19 @@ static void handle_sys(DisasContext *s, bool isread,
 
     if (!ri)
     {
-        /* Unknown register; this might be a guest error or a QEMU
-         * unimplemented feature.
-         */
-        gen_never_reach(s, "Unknown register");
+        /* Unknown to the inline table: consult the strong lookup (the ID
+         * space is served there - the armv8-base profile). Everything else
+         * reads as zero / writes ignored (RAZ/WI), the treatment QEMU
+         * gives the unimplemented sysreg space: a guest error must fail
+         * closed at the register, never abort the VMM. The helper emitters
+         * route a NULL reginfo through helper_lookup_cp_reg, which returns
+         * NULL for an unregistered key, and helper_get/set_cp_reg64 treat
+         * NULL as a no-op. */
+        if (isread) {
+            lata_helper_get_sysReg(s, key, rt, NULL);
+        } else {
+            lata_helper_set_sysReg(s, key, rt, NULL);
+        }
         return;
     }
 

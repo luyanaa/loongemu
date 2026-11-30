@@ -32,6 +32,26 @@ _start:
     .balign 8
 
 h0_entry:
+    /* REPRO (the Linux boot's dcache-clean wedge): the loop shape that
+     * pinned the boot at one TB - a DC-maintenance helper call inside a
+     * cmp/b.lo countdown. SHARE+0x200 counts the iterations; the loop must
+     * terminate with the counter at 4 and x0 advanced past x1. */
+    movz x3, #0x1200
+    movk x3, #0x8000, lsl #16     /* SHARE+0x200: the repro counter */
+    movz x0, #0x0f00
+    movk x0, #0x8000, lsl #16     /* x0 = 0x80000f00 */
+    movz x1, #0x0f10
+    movk x1, #0x8000, lsl #16     /* x1 = 0x80000f10: four 4-byte lines */
+    mov x2, #4
+repro_loop:
+    dc cvac, x0
+    add x0, x0, x2
+    cmp x0, x1
+    b.lo repro_loop
+    ldr w4, [x3]                  /* w4 = the iteration count */
+    str w4, [x3]                  /* park it back (the driver reads it) */
+    str w4, [x0, #-0x100]         /* and copy it into the clean range */
+
     /* x0 = SHARE: inside the machine RAM window (base 0x80000000 + 0x1000). */
     movz x0, #0x1000
     movk x0, #0x8000, lsl #16

@@ -74,11 +74,19 @@ static uint8_t drv_arena[256u * 1024u]
     __attribute__((aligned(4096)));
 static const LataDispatchOps *drv_ops;
 
+/* Set once the machine is built (line ~290); read by drv_halt below. */
+static LataMachine *g_machine;
 
-/* halt: the machine's exit request ends the loop. */
+/* halt: the machine's exit request ends the loop.
+ *
+ * The dispatch layer hands every ops callback its `opaque`, which for this
+ * install is the translate context, NOT the machine - casting it to
+ * LataMachine* reads offsetof(exit_request) far past the context (inside the
+ * code arena). Read the recorded machine pointer instead. */
 static bool drv_halt(void *opaque)
 {
-    return opaque != NULL && ((LataMachine *)opaque)->exit_request != 0;
+    (void)opaque;
+    return g_machine != NULL && g_machine->exit_request != 0;
 }
 
 /* The guest's code-change epoch, served to the dispatcher's SMC query: the
@@ -102,7 +110,6 @@ static void drv_bind(void *opaque, CPUARMState *env)
 
 /* The guest publishes 32-bit words; a 64-bit read spans two of them, so the
  * checks mask to the word they name. */
-static LataMachine *g_machine;
 static uint32_t rd32(uint64_t pa);
 
 /*

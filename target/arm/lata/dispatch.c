@@ -144,10 +144,23 @@ void lata_sync_icache(void *opaque, void *code_addr, size_t len)
     __asm__ volatile("ibar 0" ::: "memory");
 }
 
+/* Guest-PC ring, filled on every TB entry. A wedge post-mortem reads the
+ * last 64 entered blocks and sees the loop's shape; the overhead is one
+ * store per dispatch, which the Linux bring-up debug builds accept. */
+uint64_t lata_pc_trace[64];
+unsigned lata_pc_trace_idx;
+/* The guest x0 at each entry, same indexing: shows whether a register
+ * update inside the loop's TB survives the exit at all. */
+uint64_t lata_x0_trace[64];
+
 void lata_enter_compiled_tb(void *opaque, uint64_t pc, void *code_addr)
 {
     LataTranslateCtx *ctx = (LataTranslateCtx *)opaque;
 
+    lata_pc_trace[lata_pc_trace_idx & 63u] = pc;
+    lata_x0_trace[lata_pc_trace_idx & 63u] =
+        ctx != NULL && ctx->env != NULL ? ctx->env->xregs[0] : 0;
+    lata_pc_trace_idx++;
     (void)pc; /* the TB writes env->pc itself on every exit path */
     if (ctx == NULL || ctx->env == NULL || code_addr == NULL) {
         return;

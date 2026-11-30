@@ -97,10 +97,18 @@
 /* UAO=IMP, no CnP/LSM/IESB/EVT/E0PD, 48-bit VA (VARange=0). */
 #define LATA_PROFILE_ID_AA64MMFR2_EL1     (UINT64_C(1) << 4)
 
-/* DIC|IDC set (coherent model), 64-byte lines in both dimensions. */
-#define LATA_PROFILE_CTR_EL0              UINT64_C(0x30000404)
+/* Cache geometry (DIC|IDC set, 64-byte lines in both dimensions).
+ * DminLine lives at bits[19:16] as log2(words): the old value left that
+ * nibble at 0, which the kernel's `4 << DminLine` line-size computation
+ * turned into 4-byte clean loops - 16x the DC-maintenance work on every
+ * cacheable byte the boot touches. */
+#define LATA_PROFILE_CTR_EL0              UINT64_C(0x30040404)
 /* BS=64 bytes (0b0100), DC ZVA permitted. */
 #define LATA_PROFILE_DCZID_EL0            UINT64_C(0x4)
+/* The machine runs EL1 only: CurrentEL reads 0b0100 (EL1). head.S's boot
+ * mode check spins forever on an EL0 answer - a RAZ here is not a laziness
+ * excuse, it is a wrong answer. */
+#define LATA_PROFILE_CURRENTEL            UINT64_C(0x4)
 
 /*
  * Read an ID-space register through the profile. `env` is the CPUARMState
