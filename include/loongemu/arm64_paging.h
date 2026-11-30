@@ -1,5 +1,6 @@
 /*
- * ARMv8-A Stage-1 page-table walker (4 KiB granule, 48-bit VA).
+ * ARMv8-A Stage-1 page-table walker (4/16/64 KiB granule, 48-bit VA; the
+ * granule is read from TCR's TG0/TG1, each half using its own encoding).
  *
  * Same role as the x86-64 walker in latx-x86-paging.h: turn a guest virtual
  * address into a guest physical address through the guest's own tables, and
@@ -68,8 +69,8 @@ typedef struct Arm64Translation {
  * the selected half.
  *
  * Returns ARM64_WALK_UNSUPPORTED when the configuration is one this walker
- * does not model (MMU disabled, 16 KiB/64 KiB granule, or a disabled table
- * walk for this half); every other result names a real outcome.
+ * does not model (MMU disabled, or a disabled table walk for this half);
+ * every other result names a real outcome.
  */
 Arm64WalkResult arm64_walk(const Arm64PagingMemory *memory,
                            uint64_t ttbr0, uint64_t ttbr1, uint64_t tcr,

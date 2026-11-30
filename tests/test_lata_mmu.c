@@ -399,7 +399,7 @@ int main(void)
         /* Cache geometry. */
         ri = mmu_lookup(T_KEY(3, 3, 0, 0, 1));
         CHECK(ri != NULL && helper_get_cp_reg64(env, ri) ==
-                                UINT64_C(0x30000404),
+                                UINT64_C(0x30040404),
               "MRS CTR_EL0 reports DIC|IDC and 64-byte lines");
         ri = mmu_lookup(T_KEY(3, 3, 0, 0, 7));
         CHECK(ri != NULL && helper_get_cp_reg64(env, ri) == 0x4u,

@@ -33,8 +33,11 @@
 /* T0SZ/T1SZ = 16 -> 48-bit VA, which is the four-level 4 KiB case. */
 #define TCR_T0SZ(z)  ((uint64_t)(z) & 0x3fu)
 #define TCR_TG0_4K   (UINT64_C(0) << 14)
+#define TCR_TG0_16K  (UINT64_C(2) << 14)
+#define TCR_TG0_64K  (UINT64_C(1) << 14)
 #define TCR_T1SZ(z)  (((uint64_t)(z) & 0x3fu) << 16)
 #define TCR_TG1_4K   (UINT64_C(2) << 30)   /* TG1=0b10 selects 4 KiB */
+#define TCR_TG1_16K  (UINT64_C(1) << 30)   /* TG1=0b01 selects 16 KiB */
 #define TCR_HPD0      (UINT64_C(1) << 41)
 #define TCR_HPD1      (UINT64_C(1) << 42)
 
@@ -328,9 +331,69 @@ int main(void)
     check(arm64_walk(&mem, L0_BASE, 0, tcr | (UINT64_C(1) << 7), va,
                      ARM64_ACCESS_READ, &tr) == ARM64_WALK_UNSUPPORTED,
           "EPD0 disables the walk");
-    check(arm64_walk(&mem, L0_BASE, 0, TCR_T0SZ(16) | (UINT64_C(1) << 14),
-                     va, ARM64_ACCESS_READ, &tr) == ARM64_WALK_UNSUPPORTED,
-          "a 64 KiB granule is not modelled");
+    /* --- 16 KiB granule (the Apple guest case) -------------------------- */
+    {
+        /*
+         * T1SZ = 17 -> 47-bit kernel VA: with a 16 KiB granule the walk is
+         * exactly three levels (L1..L3), 11 index bits each -- L0 is unused,
+         * which is what says the level count derives from TnSZ, not from a
+         * fixed four-level shape.
+         */
+        const uint64_t tcr = TCR_T0SZ(17) | TCR_TG0_16K |
+                             TCR_T1SZ(17) | TCR_TG1_16K;
+        const uint64_t va = UINT64_C(0x0000123456789abc);
+        const uint64_t pa = UINT64_C(0x00400000);   /* 16 KiB aligned */
+        /* Table bases are granule-aligned, and inside TEST_MEMORY_SIZE. */
+        const uint64_t l1 = UINT64_C(0x00100000);
+        const uint64_t l2 = UINT64_C(0x00104000);
+        const uint64_t l3 = UINT64_C(0x00108000);
+
+        memset(&memory, 0, sizeof(memory));
+        write_u64(&memory, l1 + ((va >> 36) & 0x7ff) * 8,
+                  l2 | DESC_TABLE | DESC_VALID);
+        write_u64(&memory, l2 + ((va >> 25) & 0x7ff) * 8,
+                  l3 | DESC_TABLE | DESC_VALID);
+        write_u64(&memory, l3 + ((va >> 14) & 0x7ff) * 8,
+                  pa | DESC_AP(1) | DESC_AF | DESC_VALID | DESC_TABLE);
+        check(arm64_walk(&mem, l1, 0, tcr, va, ARM64_ACCESS_READ,
+                         &tr) == ARM64_WALK_OK,
+              "a 16 KiB granule walk reaches its page");
+        check(tr.page_bits == 14, "a 16 KiB page reports 14 page bits");
+        check(tr.pa == pa + (va & 0x3fff),
+              "a 16 KiB page preserves the offset");
+        check(arm64_walk(&mem, L1_BASE, 0, tcr, va + 0x4000, ARM64_ACCESS_READ,
+                         &tr) == ARM64_WALK_NOT_PRESENT,
+              "the next 16 KiB page is not mapped");
+    }
+
+    /* --- 64 KiB granule ------------------------------------------------- */
+    {
+        /*
+         * T1SZ = 16 -> 48-bit VA: 32 lookup bits over 13-bit tables leaves a
+         * partial six-bit index at L2, which is the start level.
+         */
+        const uint64_t tcr = TCR_T0SZ(16) | TCR_TG0_64K |
+                             TCR_T1SZ(16) | TCR_TG1_4K;
+        const uint64_t va = UINT64_C(0x0000123456789abc);
+        const uint64_t pa = UINT64_C(0x00400000);   /* 64 KiB aligned */
+        const uint64_t l1 = UINT64_C(0x00100000);
+        const uint64_t l2 = UINT64_C(0x00110000);
+        const uint64_t l3 = UINT64_C(0x00120000);
+
+        memset(&memory, 0, sizeof(memory));
+        write_u64(&memory, l1 + ((va >> 42) & 0x3f) * 8,
+                  l2 | DESC_TABLE | DESC_VALID);
+        write_u64(&memory, l2 + ((va >> 29) & 0x1fff) * 8,
+                  l3 | DESC_TABLE | DESC_VALID);
+        write_u64(&memory, l3 + ((va >> 16) & 0x1fff) * 8,
+                  pa | DESC_AP(1) | DESC_AF | DESC_VALID | DESC_TABLE);
+        check(arm64_walk(&mem, l1, 0, tcr, va, ARM64_ACCESS_READ,
+                         &tr) == ARM64_WALK_OK,
+              "a 64 KiB granule walk starts at L2");
+        check(tr.page_bits == 16, "a 64 KiB page reports 16 page bits");
+        check(tr.pa == pa + (va & 0xffff),
+              "a 64 KiB page preserves the offset");
+    }
 
     /* --- block descriptor at L2 is legal ------------------------------- */
     memset(&memory, 0, sizeof(memory));
