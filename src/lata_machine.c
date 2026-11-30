@@ -350,6 +350,19 @@ void lata_machine_mmio_write(LataMachine *m, uint32_t cpu, uint64_t pa,
         m->exit_request = value;
         return;
     }
+    if (pa >= LATA_MACHINE_UART_BASE &&
+        pa < LATA_MACHINE_UART_BASE + 0x1000u) {
+        uint64_t off = pa - LATA_MACHINE_UART_BASE;
+
+        if (off == 0x00u) { /* DR: one byte out, whatever the store width */
+            m->uart_bytes++;
+            if (m->uart_out != NULL) {
+                m->uart_out(m->uart_out_opaque, (uint8_t)value);
+            }
+        }
+        /* CR/IMSC/etc: writes accepted, none of them change the model. */
+        return;
+    }
     if (pa >= LATA_MACHINE_GICD_BASE &&
         pa < LATA_MACHINE_GICD_BASE + LATA_GICD_MMIO_SIZE) {
         uint64_t off = pa - LATA_MACHINE_GICD_BASE;
@@ -480,6 +493,17 @@ uint64_t lata_machine_mmio_read(LataMachine *m, uint32_t cpu, uint64_t pa,
             return (word >> ((off & 3u) * 8u)) & 0xffffu;
         }
         return word;
+    }
+    if (pa >= LATA_MACHINE_UART_BASE &&
+        pa < LATA_MACHINE_UART_BASE + 0x1000u) {
+        uint64_t off = pa - LATA_MACHINE_UART_BASE;
+
+        if (off == 0x18u) {
+            /* FR: TXFE|RXFE - the transmit fifo is always empty, so the
+             * driver never spins, and there is no input to read. */
+            return 0x90u;
+        }
+        return 0; /* DR read: no input */
     }
     if (pa >= LATA_MACHINE_CNTP_CTL0 &&
         pa < LATA_MACHINE_CNTP_CTL0 + 0x100u * LATA_MACHINE_MAX_CPU) {

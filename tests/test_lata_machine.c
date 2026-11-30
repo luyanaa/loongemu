@@ -32,7 +32,7 @@ static int failures;
         }                                                                   \
     } while (0)
 
-static uint8_t ram[64u << 20] __attribute__((aligned(4096)));
+static uint8_t ram[128u << 20] __attribute__((aligned(4096)));
 static LataMachine machine;
 
 /* Script state. */
@@ -406,6 +406,51 @@ static void scenario_wfi(void)
     (void)rc;
 }
 
+/* --- the PL011/SBSA UART: the earlycon pipe ----------------------------- */
+
+static uint8_t test_uart_log[64];
+static volatile uint32_t test_uart_log_len;
+
+static void test_uart_out(void *opaque, uint8_t byte)
+{
+    (void)opaque;
+    if (test_uart_log_len < sizeof(test_uart_log)) {
+        test_uart_log[test_uart_log_len] = byte;
+        test_uart_log_len++;
+    }
+}
+
+static void scenario_uart(void)
+{
+    reset_scenario();
+    machine.uart_out = test_uart_out;
+    machine.uart_out_opaque = NULL;
+    /* A DR store of any width emits one byte. */
+    lata_machine_mmio_write(&machine, 0, LATA_MACHINE_UART_BASE, 4, 'L');
+    lata_machine_mmio_write(&machine, 0, LATA_MACHINE_UART_BASE, 1, 'A');
+    lata_machine_mmio_write(&machine, 0, LATA_MACHINE_UART_BASE, 2, 'T');
+    lata_machine_mmio_write(&machine, 0, LATA_MACHINE_UART_BASE, 4, 'A');
+    CHECK(test_uart_log_len == 4, "uart: four DR stores emitted four bytes");
+    CHECK(test_uart_log[0] == 'L' && test_uart_log[1] == 'A' &&
+              test_uart_log[2] == 'T' && test_uart_log[3] == 'A',
+          "uart: the bytes are the earlycon payload");
+    CHECK(machine.uart_bytes == 4, "uart: the emit count tracks");
+    /* FR reads as TXFE|RXFE: the driver never waits. DR reads: no input. */
+    CHECK(lata_machine_mmio_read(&machine, 0,
+                                 LATA_MACHINE_UART_BASE + 0x18u, 4) == 0x90u,
+          "uart: FR reads TXFE|RXFE");
+    CHECK(lata_machine_mmio_read(&machine, 0, LATA_MACHINE_UART_BASE, 4) == 0,
+          "uart: DR read returns no input");
+    /* Without a hook the bytes still count, dropped. */
+    test_uart_log_len = 0;
+    machine.uart_out = NULL;
+    lata_machine_mmio_write(&machine, 0, LATA_MACHINE_UART_BASE, 4, 'x');
+    CHECK(machine.uart_bytes == 5 && test_uart_log_len == 0,
+          "uart: a NULL hook drops the byte and keeps the count");
+    machine.uart_out = NULL;
+    machine.uart_bytes = 0;
+}
+
 /* --- the kernel boot API: bootargs, initrd, direct Image boot ---------- */
 
 /* A byte pattern search over the built DTB (no libfdt here; the properties
@@ -670,6 +715,7 @@ int main(void)
     scenario_timer();
     scenario_irq();
     scenario_wfi();
+    scenario_uart();
     scenario_boot_api();
     printf("checks %d failures %d\n", checks, failures);
     return failures == 0 ? 0 : 1;

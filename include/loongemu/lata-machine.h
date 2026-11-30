@@ -43,8 +43,10 @@ extern "C" {
 #define LATA_MACHINE_KERNEL_BASE (LATA_MACHINE_RAM_BASE + UINT64_C(0x00200000))
 #define LATA_MACHINE_FIRMWARE_MAX UINT64_C(0x00200000)
 /* The initial ramdisk: loaded here and published through /chosen
- * (linux,initrd-start/end), the arm64 Image boot protocol. */
-#define LATA_MACHINE_INITRD_BASE (LATA_MACHINE_RAM_BASE + UINT64_C(0x02000000))
+ * (linux,initrd-start/end), the arm64 Image boot protocol. 64 MiB in: the
+ * real Alpine Image spans 0x80200000..0x822d0000 (34.4 MB), so 32 MiB would
+ * collide with it. */
+#define LATA_MACHINE_INITRD_BASE (LATA_MACHINE_RAM_BASE + UINT64_C(0x04000000))
 #define LATA_MACHINE_DTB_SIZE (64u << 10)
 #define LATA_MACHINE_DTB_RESERVE UINT64_C(0x00100000)
 #define LATA_MACHINE_UART_BASE UINT64_C(0x1c090000) /* SBSA PL011 */
@@ -227,6 +229,13 @@ typedef struct LataMachine {
     /* Set by lata_machine_mmu_ops_enable(): dispatch_once re-installs the
      * translating mem-ops on the (lazily created, rebindable) context. */
     bool mmu_ops_installed;
+    /* PL011/SBSA UART console (uart@1c090000, reg-shift 2): a guest store to
+     * DR emits one byte through the hook - NULL drops it, still counted. FR
+     * reads as TXFE|RXFE so the driver never waits. This is the earlycon
+     * pipe: the boot console's first bytes land here. */
+    void (*uart_out)(void *opaque, uint8_t byte);
+    void *uart_out_opaque;
+    uint64_t uart_bytes;
     bool failed;
     bool trapped;
     uint64_t trap_count;

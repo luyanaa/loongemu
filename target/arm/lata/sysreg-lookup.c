@@ -79,6 +79,12 @@ static const LataIdRegEntry g_id_reg_table[] = {
      * probed with (was duplicated in the machine read hook). */
     { LATA_SYS_KEY(3, 3, 0, 0, 1), "CTR_EL0", LATA_PROFILE_CTR_EL0 },
     { LATA_SYS_KEY(3, 3, 0, 0, 7), "DCZID_EL0", LATA_PROFILE_DCZID_EL0 },
+    /* Current exception level: EL1 only in this machine (the value is
+     * fixed; head.S's boot-mode check spins forever on an EL0 answer). */
+    { LATA_SYS_KEY(3, 0, 4, 2, 2), "CurrentEL", LATA_PROFILE_CURRENTEL },
+    /* DAIF reads the live PSTATE mask bits (the reader special-cases the
+     * name; the value here is unused). */
+    { LATA_SYS_KEY(3, 3, 4, 2, 1), "DAIF", 0 },
 };
 
 static const LataSysRegEntry g_sysreg_table[] = {
@@ -146,6 +152,16 @@ uint64_t lata_cpu_profile_read_id(void *envp, const char *name)
         uint64_t hartid = env != NULL ? (uint64_t)env->hartid : 0;
 
         return LATA_PROFILE_MPIDR_BASE | (hartid & UINT64_C(0xff));
+    }
+    /* DAIF reads the live PSTATE mask bits. */
+    if (name != NULL && strcmp(name, "DAIF") == 0 && env != NULL) {
+        return (((uint64_t)env->pstate) >> 6) & 0xfu;
+    }
+    /* DAIF reads the live PSTATE mask bits. */
+    if (name != NULL && strcmp(name, "DAIF") == 0) {
+        uint32_t pstate = env != NULL ? (uint32_t)env->pstate : 0;
+
+        return (pstate >> 6) & 0xfu;
     }
     for (i = 0; i < sizeof(g_id_reg_table) / sizeof(g_id_reg_table[0]); i++) {
         if (strcmp(g_id_reg_table[i].name, name) == 0) {
