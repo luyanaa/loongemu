@@ -128,6 +128,29 @@ build/test_riscv_plic: tests/test_riscv_plic.c src/riscv_plic.c \
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I include \
 	      tests/test_riscv_plic.c src/riscv_plic.c src/mmio_bus.c -o $@
 
+# LATA vmapple boot contract: the Apple boot_args struct and the device tree
+# shape a Darwin kernel reads.  The tree is also handed to a real dtc when one
+# is installed, the same check the SBSA tree went through.
+test-lata-vmapple: build/test_lata_vmapple
+	./build/test_lata_vmapple
+	@if command -v dtc >/dev/null 2>&1; then \
+	  dtc -I dtb -O dts build/lata_vmapple.dtb > /dev/null && \
+	  echo "  vmapple dtb: passes real dtc"; \
+	else echo "  vmapple dtb: dtc not installed, structural checks only"; fi
+
+build/test_lata_vmapple: tests/test_lata_vmapple.c src/lata_bootargs.c \
+                         src/lata_vmapple.c target/arm/lata/lata-fdt.c \
+                         include/loongemu/lata-bootargs.h \
+                         include/loongemu/lata-vmapple.h \
+                         target/arm/lata/include/lata-fdt.h
+	@mkdir -p build
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I include -I. \
+	      -iquote latx/compat -iquote latx/compat/include \
+	      -Ilata/compat -Itarget/arm/lata -Itarget/arm/lata/include \
+	      -Ishared/backend/loongarch/include -Ishared/pvir/include \
+	      tests/test_lata_vmapple.c src/lata_bootargs.c src/lata_vmapple.c \
+	      target/arm/lata/lata-fdt.c -o $@
+
 # LATA interrupt substrate: GICv2-lite + the generic timer, host-tested.
 test-lata-gic: build/test_lata_gic
 	./build/test_lata_gic

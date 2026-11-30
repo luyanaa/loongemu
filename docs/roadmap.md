@@ -276,6 +276,33 @@ host-fault path still hard-codes DFSC 0x5, because the mem-ops status
 vocabulary carries no level; and the address-size check's canonical rule is
 only exercised by the walker's own tests, not by a guest.
 
+**The vmapple boot contract (2026, the first macOS slice).** Two builders
+landed as libraries with no board wired to them yet:
+
+- `src/lata_bootargs.c` + `include/loongemu/lata-bootargs.h` - Apple's 1152
+  byte `boot_args`, one `_Static_assert` per field offset. The measured
+  offsets are the specification: the layout puts `bootFlags` at 0x470 where
+  the classic XNU struct has 0x46c, and the measurement wins. `device_tree`
+  is a virtual address because the kernel dereferences it.
+- `src/lata_vmapple.c` + `include/loongemu/lata-vmapple.h` - the device tree
+  shape a Darwin kernel reads before it reaches its console: `/clock-frequency`
+  (zero is the event-stream panic), `/chosen/dram-base|dram-size` (absent is
+  the arm_init panic), one `state="running"` CPU among `"waiting"` ones (none
+  is a release-stripped assert, a NULL boot_cpu dereference), the AIC node
+  (not a GIC), the console window and the watchdog window. Each node carries
+  the reason it exists; the config refuses the three shapes that panic.
+  `make test-lata-vmapple` builds the tree, walks it structurally and hands
+  it to a real dtc.
+
+Wiring still to do - all of it in `src/lata_machine.c`, which currently
+carries unrelated work in progress: a Darwin profile for `build_dtb` (this
+tree instead of the SBSA one), `lata_machine_boot_kernel` entering with
+x0 = entry mode / x1 = boot_args instead of x0 = DTB, and the kernel image
+loader: a virtualized macOS kernel ships as a `MH_FILESET` kernelcache,
+not as the `ARMd` Image the SBSA path boots.
+The board-side device models the tree describes (AIC, dockchannel-uart,
+watchdog) are the next round after that.
+
 Rest of the LATA route (unchanged items beyond the Linux slice):
 
 | priority | work |
