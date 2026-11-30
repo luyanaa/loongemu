@@ -395,6 +395,73 @@ int main(void)
               "a 64 KiB page preserves the offset");
     }
 
+    /* --- the fault names the level the walk stopped at ------------------ */
+    {
+        const uint64_t tcr16 = TCR_T0SZ(17) | TCR_TG0_16K |
+                               TCR_T1SZ(17) | TCR_TG1_16K;
+        const uint64_t va = UINT64_C(0x0000123456789abc);
+        const uint64_t l1 = UINT64_C(0x00100000);
+        const uint64_t l2 = UINT64_C(0x00110000);
+        const uint64_t l3 = UINT64_C(0x00120000);
+        const uint64_t pa = UINT64_C(0x00400000);
+
+        /* An empty L1: the first descriptor read is the fault, at L1. */
+        memset(&memory, 0, sizeof(memory));
+        check(arm64_walk(&mem, l1, 0, tcr16, va, ARM64_ACCESS_READ, &tr) ==
+                  ARM64_WALK_NOT_PRESENT,
+              "an empty 16 KiB L1 is not-present");
+        check(tr.level == 1, "the fault names level 1");
+        check(arm64_fault_status(ARM64_WALK_NOT_PRESENT, ARM64_ACCESS_READ,
+                                 tr.level) == 0x25,
+              "the ISS is a level-1 translation fault");
+        check(arm64_fault_status(ARM64_WALK_NOT_PRESENT, ARM64_ACCESS_WRITE,
+                                 tr.level) == (0x25 | 0x40),
+              "WnR is ISS bit 6");
+
+        /* A read-only 16 KiB leaf: the permission fault names L3. */
+        memset(&memory, 0, sizeof(memory));
+        write_u64(&memory, l1 + ((va >> 36) & 0x7ff) * 8,
+                  l2 | DESC_TABLE | DESC_VALID);
+        write_u64(&memory, l2 + ((va >> 25) & 0x7ff) * 8,
+                  l3 | DESC_TABLE | DESC_VALID);
+        write_u64(&memory, l3 + ((va >> 14) & 0x7ff) * 8,
+                  pa | DESC_AP(2) | DESC_AF | DESC_VALID | DESC_TABLE);
+        check(arm64_walk(&mem, l1, 0, tcr16, va, ARM64_ACCESS_READ, &tr) ==
+                  ARM64_WALK_OK,
+              "the read-only leaf loads");
+        check(tr.level == 3, "a 16 KiB leaf sits at level 3");
+        check(arm64_walk(&mem, l1, 0, tcr16, va, ARM64_ACCESS_WRITE, &tr) ==
+                  ARM64_WALK_PROTECTION,
+              "a write to the read-only leaf is a permission fault");
+        check(arm64_fault_status(ARM64_WALK_PROTECTION, ARM64_ACCESS_WRITE,
+                                 tr.level) == (0x0f | 0x40),
+              "the ISS is a level-3 permission fault, WnR set");
+
+        /* A VA above the regime's size: an address-size fault at the start
+         * level (T1SZ = 17 over a 16 KiB granule starts at L1). */
+        check(arm64_walk(&mem, l1, 0, tcr16, UINT64_C(0x0000800012345678),
+                         ARM64_ACCESS_READ, &tr) == ARM64_WALK_ADDRESS_SIZE,
+              "a VA above va_bits is an address-size fault");
+        check(tr.level == 1, "the size fault names the start level");
+        check(arm64_fault_status(ARM64_WALK_ADDRESS_SIZE, ARM64_ACCESS_READ,
+                                 tr.level) == 0x21,
+              "the ISS is a level-1 address-size fault");
+
+        /* A block descriptor where only a page is legal (L3) is a reserved
+         * encoding: a translation fault at that level. */
+        memset(&memory, 0, sizeof(memory));
+        write_u64(&memory, l1 + ((va >> 36) & 0x7ff) * 8,
+                  l2 | DESC_TABLE | DESC_VALID);
+        write_u64(&memory, l2 + ((va >> 25) & 0x7ff) * 8,
+                  l3 | DESC_TABLE | DESC_VALID);
+        write_u64(&memory, l3 + ((va >> 14) & 0x7ff) * 8,
+                  pa | DESC_AP(1) | DESC_AF | DESC_VALID);
+        check(arm64_walk(&mem, l1, 0, tcr16, va, ARM64_ACCESS_READ, &tr) ==
+                  ARM64_WALK_RESERVED,
+              "a block in a page table is a reserved encoding");
+        check(tr.level == 3, "the reserved encoding names its level");
+    }
+
     /* --- block descriptor at L2 is legal ------------------------------- */
     memset(&memory, 0, sizeof(memory));
     {

@@ -257,21 +257,24 @@ Next round (one list, smallest bootable slice first):
 Non-goals for that round: PCIe (kernel boots without a host bridge), SBSA
 watchdog, GICv3/ITS, UEFI runtime services (the DT boot path does not use them).
 
-**16K/64K granules (2026, for macOS arm64 - landed, one gap left).** The
-Stage-1 walker takes the granule from TCR (each half its own field, reserved
-encodings rejected before the per-level arithmetic), the partial top level
-consumes its remainder bits, and output addresses are granule-aligned. The
-SoftTLB keys hits off the entry's own leaf (`page_bits` in the entry), so a
-16 KiB mapping is one entry per bucket rather than four 4 KiB masks. Two
-known gaps, recorded so they are not relearned:
+**16K/64K granules (2026, for macOS arm64 - landed).** The Stage-1 walker
+takes the granule from TCR (each half its own field, reserved encodings
+rejected before the per-level arithmetic), the partial top level consumes its
+remainder bits, and output addresses are granule-aligned. The SoftTLB keys
+hits off the entry's own leaf (`page_bits`), and a second coarse array hashed
+by the 16 KiB page serves every sub-page of a coarse leaf, so one walk covers
+a 16 KiB page. `direct_span_admissible()` walks a span at the covering
+entry's granule and compares each leaf's delta, so coarse leaves get the fast
+path back; it also refuses a leaf whose PA is outside the RAM array (a
+mapping the checked path reports as unmapped must not become a host
+address). `arm64_fault_status()` now names the level the walk stopped at
+(translation 0x24+lvl, permission 0x0c+lvl, address-size 0x20+lvl, the last
+as its own `ARM64_WALK_ADDRESS_SIZE` result).
 
-- `direct_span_admissible()` walks the span at 4 KiB and compares one delta
-  across chunks; within one 16 KiB leaf the delta varies per chunk, so every
-  coarse-leaf span is rejected and takes the checked path. The fix is a
-  second, granule-keyed probe array filled on the leaf's first touch.
-- `arm64_fault_status()` still reports level 0 / level 3 regardless of where
-  the walk stopped; the level has to thread out of the walk into the mem-ops
-  status vocabulary before the ISS can name it.
+Still open on this line: the fault level has no reader yet -- the machine's
+host-fault path still hard-codes DFSC 0x5, because the mem-ops status
+vocabulary carries no level; and the address-size check's canonical rule is
+only exercised by the walker's own tests, not by a guest.
 
 Rest of the LATA route (unchanged items beyond the Linux slice):
 

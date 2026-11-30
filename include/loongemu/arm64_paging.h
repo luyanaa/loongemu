@@ -35,8 +35,9 @@ typedef enum Arm64WalkResult {
     ARM64_WALK_OK = 0,
     ARM64_WALK_NOT_PRESENT,   /* invalid descriptor: translation fault */
     ARM64_WALK_PROTECTION,    /* valid, but AP/XN/PXN deny this access */
+    ARM64_WALK_ADDRESS_SIZE,  /* bits above the regime's size: size fault */
     ARM64_WALK_RESERVED,      /* malformed: bad block/page size or attribute */
-    ARM64_WALK_UNSUPPORTED,   /* MMU off, or a granule/TBI this walker lacks */
+    ARM64_WALK_UNSUPPORTED,   /* MMU off, or a disabled table walk */
 } Arm64WalkResult;
 
 /*
@@ -54,7 +55,8 @@ typedef struct Arm64PagingMemory {
 typedef struct Arm64Translation {
     uint64_t pa;         /* guest physical address of the access */
     uint64_t desc;       /* the leaf descriptor that produced it */
-    uint32_t page_bits;  /* 12, 21 or 30 */
+    uint32_t page_bits;  /* 12, 14, 16, or a block size */
+    uint32_t level;      /* the architectural level the walk stopped at */
     uint32_t perm;       /* effective R/W/X rights, using the access-mask bits */
     uint32_t el0_perm;   /* R/W the mapping grants EL0 (PAN's input) */
 } Arm64Translation;
@@ -90,8 +92,18 @@ Arm64WalkResult arm64_walk_ex(const Arm64PagingMemory *memory,
                               uint64_t sctlr, uint64_t va, uint32_t access,
                               Arm64Translation *out);
 
-/* The ESR_EL1 fault status class / ISS this walk would raise, or 0 for OK. */
-uint32_t arm64_fault_status(Arm64WalkResult result, uint32_t access);
+/*
+ * The ESR_EL1 ISS this walk outcome raises (DDI 0487, D8.5, long
+ * descriptor): `level` is the architectural level the walk stopped at,
+ * from the translation the caller passed in -- on a fault it names the
+ * level of the descriptor being read, or the start level for a size
+ * fault; on OK it is the leaf's level.  An invalid descriptor raises a
+ * translation fault at its level (same DFSC as not-present); a size
+ * fault is its own DFSC class.  0 for OK and for UNSUPPORTED (no walk
+ * happens there; the caller's MMU-off path does not fault).
+ */
+uint32_t arm64_fault_status(Arm64WalkResult result, uint32_t access,
+                            uint32_t level);
 
 #ifdef __cplusplus
 }

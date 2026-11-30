@@ -151,28 +151,35 @@ static int read_desc(const Arm64PagingMemory *memory, uint64_t pa,
     return memory->read_u64(memory->opaque, pa, value);
 }
 
-uint32_t arm64_fault_status(Arm64WalkResult result, uint32_t access)
+uint32_t arm64_fault_status(Arm64WalkResult result, uint32_t access,
+                            uint32_t level)
 {
     /*
      * ESR_EL1: EC 0x25 (data abort, lower EL) occupies bits 31:26, and WnR is
-     * bit 6.  DFSC/IFSC name the fault in bits 5:0.
+     * bit 6.  DFSC/IFSC name the fault in bits 5:0 (DDI 0487, D8.5, long
+     * descriptor): translation fault L0-3 = 0x24..0x27, permission fault
+     * L0-3 = 0x0C..0x0F, address size fault L0-3 = 0x20..0x23.  An invalid
+     * descriptor raises a translation fault at its level, the same DFSC as
+     * not-present.
      */
     uint32_t iss;
+    uint32_t lvl = (level > 3u) ? 0u : level;
 
     switch (result) {
     case ARM64_WALK_OK:
         return 0;
     case ARM64_WALK_NOT_PRESENT:
-        iss = 0x04;            /* translation fault, level 0 */
+    case ARM64_WALK_RESERVED:
+        iss = 0x24u + lvl;     /* translation fault, level `lvl` */
         break;
     case ARM64_WALK_PROTECTION:
-        iss = 0x0d;            /* permission fault, level 3 */
+        iss = 0x0cu + lvl;     /* permission fault, level `lvl` */
         break;
-    case ARM64_WALK_RESERVED:
-        iss = 0x15;            /* synchronous external abort, level 0 */
+    case ARM64_WALK_ADDRESS_SIZE:
+        iss = 0x20u + lvl;     /* address size fault, level `lvl` */
         break;
     default:
-        return 0;
+        return 0;              /* UNSUPPORTED: no walk happened */
     }
     if (access & ARM64_ACCESS_WRITE) {
         iss |= (1u << 6);
@@ -233,17 +240,8 @@ Arm64WalkResult arm64_walk_ex(const Arm64PagingMemory *memory,
 
         if (page_bits == 0u || va_bits > 48u ||
             va_bits <= page_bits || index_bits == 0u) {
-            return ARM64_WALK_RESERVED;
-        }
-
-        /*
-         * Address-size fault: bits above va_bits must be clear.  The canonical
-         * sign extension is stripped first, so a TTBR1 VA like 0xfffffe00...
-         * normalizes to its low va_bits and the check below names exactly the
-         * bits the hardware would reject (DDI 0487 D8.5.2).
-         */
-        va &= ((UINT64_C(1) << va_bits) - 1u);
-        if (va >> va_bits) {
+            /* A configuration this walker refuses; no level is meaningful. */
+            out->level = 0u;
             return ARM64_WALK_RESERVED;
         }
 
@@ -264,10 +262,29 @@ Arm64WalkResult arm64_walk_ex(const Arm64PagingMemory *memory,
             uint32_t top_index_mask = (1u << top_index_bits) - 1u;
             int shift = (int)va_bits;
 
+            /* Address-size fault: the bits above va_bits must be the canonical
+             * extension -- all zero for a TTBR0 VA, all ones for a TTBR1 one.
+             * Anything else is the fault the hardware raises (DDI 0487
+             * D8.5.2); it names the start level, nothing having been walked
+             * yet.  The sign extension is then stripped for the indexing
+             * below, so a TTBR1 VA like 0xfffffe00... indexes its low bits. */
+            {
+                uint64_t above = va >> va_bits;
+
+                if (above != 0u && above != (UINT64_MAX >> va_bits)) {
+                    out->level = 4u - levels;
+                    return ARM64_WALK_ADDRESS_SIZE;
+                }
+            }
+            va &= (UINT64_C(1) << va_bits) - 1u;
+
             for (uint32_t lvl = 0; lvl < levels; lvl++) {
                 uint32_t index;
                 uint64_t desc;
 
+                /* The architectural level this descriptor lives at; a fault
+                 * raised inside the iteration names it. */
+                out->level = 4u - levels + lvl;
                 /* The top level consumes the partial index and masks it to
                  * its own width; the levels below take full indices. */
                 shift -= (int)((lvl == 0u) ? top_index_bits : index_bits);
@@ -421,6 +438,7 @@ Arm64WalkResult arm64_walk_ex(const Arm64PagingMemory *memory,
                                   (va & ((UINT64_C(1) << leaf_bits) - 1u));
                         out->desc = desc;
                         out->page_bits = leaf_bits;
+                        out->level = 4u - levels + lvl;   /* the leaf */
                         out->perm = perm;
                         /* What EL0 could do here, regardless of who is
                          * asking: PAN's input (a mapping is EL0-accessible
@@ -436,6 +454,10 @@ Arm64WalkResult arm64_walk_ex(const Arm64PagingMemory *memory,
                     }
                 }
             }
+            /* Every descriptor was a table: an honest TnSZ/table pair never
+             * gets here (the last level's 0b11 is the page form), so this
+             * names L3, the deepest level the format has. */
+            out->level = 3u;
             return ARM64_WALK_NOT_PRESENT;            /* ran out of levels */
         }
     }

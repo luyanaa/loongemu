@@ -55,6 +55,16 @@ typedef struct LataSoftTlbEntry {
 } LataSoftTlbEntry;
 
 static LataSoftTlbEntry g_softtlb[LATA_MACHINE_MAX_CPU][LATA_SOFTTLB_BUCKETS];
+/*
+ * The coarse-leaf probe: entries whose leaf is larger than 4 KiB (the 16 KiB
+ * macOS granule, 64 KiB, or a block) cannot be reached from a 4 KiB-hashed
+ * bucket when the access lands in a later sub-page, so they also live here,
+ * hashed by the 16 KiB page.  Without it a 16 KiB leaf costs one walk per
+ * 4 KiB sub-page.
+ */
+#define LATA_GRANULETLB_BUCKETS 64
+static LataSoftTlbEntry
+    g_granuletlb[LATA_MACHINE_MAX_CPU][LATA_GRANULETLB_BUCKETS];
 static uint64_t g_softtlb_generation[LATA_MACHINE_MAX_CPU];
 
 static uint32_t softtlb_gen(uint32_t cpu)
@@ -67,50 +77,57 @@ static uint32_t softtlb_bucket(uint64_t va)
     return (uint32_t)((va >> 12) % LATA_SOFTTLB_BUCKETS);
 }
 
-static void softtlb_fill(uint32_t cpu, uint64_t va, const Arm64Translation *tr)
+static uint32_t granuletlb_bucket(uint64_t va)
 {
-    LataSoftTlbEntry *e = &g_softtlb[cpu][softtlb_bucket(va)];
+    return (uint32_t)((va >> 14) % LATA_GRANULETLB_BUCKETS);
+}
+
+/* The entry that covers `va`, from the 4 KiB array first and the coarse
+ * array second; NULL when neither holds a live covering entry.  The entry's
+ * own page_bits decides the coverage, so a 16 KiB entry answers for every
+ * one of its sub-pages. */
+static const LataSoftTlbEntry *softtlb_entry(uint32_t cpu, uint64_t va)
+{
+    const uint32_t gen = softtlb_gen(cpu);
+    const LataSoftTlbEntry *e = &g_softtlb[cpu][softtlb_bucket(va)];
+
+    /* perm != 0 is the "filled" mark: a never-written entry has gen 0, and
+     * generation 0 matches a fresh CPU. */
+    if (e->gen_lo == gen && e->perm != 0u &&
+        e->va_page == (va & ~((UINT64_C(1) << e->page_bits) - 1u))) {
+        return e;
+    }
+    e = &g_granuletlb[cpu][granuletlb_bucket(va)];
+    if (e->gen_lo == gen && e->perm != 0u &&
+        e->va_page == (va & ~((UINT64_C(1) << e->page_bits) - 1u))) {
+        return e;
+    }
+    return NULL;
+}
+
+static void softtlb_store(LataSoftTlbEntry *e, uint64_t va,
+                          const Arm64Translation *tr, uint32_t gen)
+{
     uint64_t page_mask = (UINT64_C(1) << tr->page_bits) - 1u;
 
     e->va_page = va & ~page_mask;
     e->pa_page = tr->pa & ~page_mask;
     e->perm = tr->perm;
     e->el0_perm = tr->el0_perm;
-    e->gen_lo = softtlb_gen(cpu);
+    e->gen_lo = gen;
     e->page_bits = tr->page_bits;
 }
 
-/* 1 when the entry covers `va` with at least `need`, 0 otherwise. */
-static int softtlb_hit(uint32_t cpu, uint64_t va, uint32_t need)
+static void softtlb_fill(uint32_t cpu, uint64_t va, const Arm64Translation *tr)
 {
-    const LataSoftTlbEntry *e = &g_softtlb[cpu][softtlb_bucket(va)];
-    uint64_t page_mask = (UINT64_C(1) << e->page_bits) - 1u;
+    const uint32_t gen = softtlb_gen(cpu);
 
-    if (e->gen_lo != softtlb_gen(cpu) ||
-        e->va_page != (va & ~page_mask)) {
-        return 0;
+    /* The 4 KiB bucket serves the sub-page that took the walk. */
+    softtlb_store(&g_softtlb[cpu][softtlb_bucket(va)], va, tr, gen);
+    if (tr->page_bits > 12u) {
+        /* The coarse bucket serves every sub-page of the same leaf. */
+        softtlb_store(&g_granuletlb[cpu][granuletlb_bucket(va)], va, tr, gen);
     }
-    return (e->perm & need) == need;
-}
-
-/* The el0 rights of the entry covering `va`, or 0 when none is valid. */
-static uint32_t softtlb_el0_perm(uint32_t cpu, uint64_t va)
-{
-    const LataSoftTlbEntry *e = &g_softtlb[cpu][softtlb_bucket(va)];
-    uint64_t page_mask = (UINT64_C(1) << e->page_bits) - 1u;
-
-    if (e->gen_lo != softtlb_gen(cpu) ||
-        e->va_page != (va & ~page_mask)) {
-        return 0;
-    }
-    return e->el0_perm;
-}
-
-static uint64_t softtlb_pa(uint32_t cpu, uint64_t va)
-{
-    const LataSoftTlbEntry *e = &g_softtlb[cpu][softtlb_bucket(va)];
-
-    return e->pa_page + (va & ((UINT64_C(1) << e->page_bits) - 1u));
 }
 
 /* ---- The walker's memory callback: guest RAM through the board --------- */
@@ -149,6 +166,7 @@ static LataGuestMemStatus walk_status(Arm64WalkResult r)
     case ARM64_WALK_OK:
         return LATA_MEM_OK;
     case ARM64_WALK_NOT_PRESENT:
+    case ARM64_WALK_ADDRESS_SIZE:
     case ARM64_WALK_RESERVED:
     case ARM64_WALK_UNSUPPORTED:
         return LATA_MEM_FAULT_TRANSLATION;
@@ -194,20 +212,27 @@ static LataGuestMemStatus translate_one(LataMachine *m, CPUARMState *env,
     if (vaddr + size > page_end) {
         return LATA_MEM_FAULT_ALIGNMENT; /* caller splits cross-page spans */
     }
-    /* PAN gates both the hit and the walk path: it can flip mid-TB, so the
-     * check must not be folded into the cached permission word alone. */
-    if (!is_unpriv && (env->pstate & LATA_PSTATE_PAN) != 0 &&
-        (softtlb_el0_perm(cpu, vaddr) & need &
-         (ARM64_ACCESS_READ | ARM64_ACCESS_WRITE)) != 0) {
-        return LATA_MEM_FAULT_PERMISSION;
-    }
-    if (softtlb_hit(cpu, vaddr, need) &&
-        (!user_view ||
-         (softtlb_el0_perm(cpu, vaddr) & need &
-          (ARM64_ACCESS_READ | ARM64_ACCESS_WRITE)) ==
-             (need & (ARM64_ACCESS_READ | ARM64_ACCESS_WRITE)))) {
-        *pa = softtlb_pa(cpu, vaddr);
-        return LATA_MEM_OK;
+    {
+        /* One probe covers both the PAN gate and the hit: the entry that
+         * answers for this address, whatever its leaf granule. */
+        const LataSoftTlbEntry *e = softtlb_entry(cpu, vaddr);
+        const uint32_t rw = ARM64_ACCESS_READ | ARM64_ACCESS_WRITE;
+
+        if (e != NULL) {
+            /* PAN: a privileged data access to a mapping that grants EL0 the
+             * right is a permission fault, whatever the EL1 rights say. It
+             * can flip mid-TB, so it is never folded into the cached word. */
+            if (!is_unpriv && (env->pstate & LATA_PSTATE_PAN) != 0 &&
+                (e->el0_perm & need & rw) != 0) {
+                return LATA_MEM_FAULT_PERMISSION;
+            }
+            if ((e->perm & need) == need &&
+                (!user_view || (e->el0_perm & need & rw) == (need & rw))) {
+                *pa = e->pa_page + (vaddr &
+                                    ((UINT64_C(1) << e->page_bits) - 1u));
+                return LATA_MEM_OK;
+            }
+        }
     }
     {
         Arm64WalkResult r;
@@ -234,7 +259,7 @@ static LataGuestMemStatus translate_one(LataMachine *m, CPUARMState *env,
             return LATA_MEM_FAULT_PERMISSION; /* unpriv, denied at EL0 */
         }
         softtlb_fill(cpu, vaddr, &tr);
-        *pa = softtlb_pa(cpu, vaddr);
+        *pa = tr.pa;   /* the walk already resolved this address */
         return LATA_MEM_OK;
     }
 }
@@ -684,14 +709,15 @@ static bool direct_span_admissible(CPUARMState *env, uint64_t vaddr,
     page = vaddr & ~UINT64_C(0xfff);
     last_page = (vaddr + size - 1) & ~UINT64_C(0xfff);
     delta0 = -1;
-    for (; ; page += 0x1000u) {
-        const LataSoftTlbEntry *e =
-            &g_softtlb[cpu][(uint32_t)((page >> 12) %
-                                       LATA_SOFTTLB_BUCKETS)];
+    for (;;) {
+        /* The entry that covers this chunk, whatever its leaf granule. */
+        const LataSoftTlbEntry *e = softtlb_entry(cpu, page);
+        uint64_t leaf_size;
+        uint64_t leaf_base;
         int64_t delta;
 
-        if (e->gen_lo != softtlb_gen(cpu) || e->va_page != page) {
-            return false; /* cold page: the checked path fills the TLB */
+        if (e == NULL) {
+            return false; /* cold chunk: the checked path fills the TLB */
         }
         if ((e->perm & need) != need) {
             return false;
@@ -700,7 +726,19 @@ static bool direct_span_admissible(CPUARMState *env, uint64_t vaddr,
                     (ARM64_ACCESS_READ | ARM64_ACCESS_WRITE)) != 0) {
             return false; /* the checked path raises the precise fault */
         }
-        delta = (int64_t)(e->pa_page - page) +
+        if (e->pa_page < LATA_MACHINE_RAM_BASE ||
+            e->pa_page - LATA_MACHINE_RAM_BASE >
+                m->sys.mem.ram_size -
+                    ((UINT64_C(1) << e->page_bits) - 1u)) {
+            /* Mapped, but not onto the RAM array (device space): the fast
+             * path must not turn that into a host address. */
+            return false;
+        }
+        /* The leaf's own base decides the chunk delta, so all four 4 KiB
+         * chunks of one 16 KiB leaf report the same delta. */
+        leaf_size = UINT64_C(1) << e->page_bits;
+        leaf_base = page & ~(leaf_size - 1u);
+        delta = (int64_t)(e->pa_page - leaf_base) +
                 (int64_t)((uintptr_t)m->sys.mem.ram -
                           LATA_MACHINE_RAM_BASE);
         if (delta0 == -1) {
@@ -708,9 +746,11 @@ static bool direct_span_admissible(CPUARMState *env, uint64_t vaddr,
         } else if (delta != delta0) {
             return false; /* PA mapping not contiguous across the span */
         }
-        if (page == last_page) {
+        if (page >= last_page) {
             break;
         }
+        /* Skip the rest of this leaf: the entry already answered for it. */
+        page = leaf_base + leaf_size;
     }
     g_direct_delta[cpu] = delta0;
     return true;

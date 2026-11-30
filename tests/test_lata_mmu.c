@@ -626,6 +626,65 @@ int main(void)
                   LATA_MEM_OK,
               "after a TLBI the 16 KiB page re-walks");
 
+        /* ---- The coarse probe and the RAM guard ---------------------- */
+        {
+            const LataGuestMemOps *ops2 = lata_get_guest_mem_ops();
+            const LataGuestMemDirectPolicy *policy2 = ops2->direct;
+            uint64_t e1;
+
+            lata_machine_tlbi(m, 0, LATA_TLBI_VMALLE1, 0);
+            CHECK(lata_guest_mem_probe(env, va, 4, false, false) ==
+                      LATA_MEM_OK,
+                  "one sub-page warms the 16 KiB leaf");
+            e1 = policy2->epoch(env);
+            /* The 4 KiB bucket of sub-page 2 is cold, so an admission there
+             * can only come from the coarse entry: this is one walk per
+             * leaf, not one per sub-page. */
+            CHECK(lata_guest_mem_direct_admit_delta(env, va + 0x2008, 8,
+                                                    false,
+                                                    e1) !=
+                      LATA_DIRECT_SPAN_REJECTED_DELTA,
+                  "the coarse entry admits an untouched sub-page");
+            {
+                int64_t d = lata_guest_mem_direct_admit_delta(
+                    env, va + 0x2008, 8, false, e1);
+                uint8_t *host = (uint8_t *)(uintptr_t)(va + 0x2008 +
+                                                       (uint64_t)d);
+
+                *host = 0x3c;
+                CHECK(ram[0x300000 + 0x2008] == 0x3c,
+                      "the coarse delta lands at the leaf's PA");
+            }
+            /* A span reaching into a second, unwarmed leaf is rejected. */
+            CHECK(lata_guest_mem_direct_admit_delta(env, va + 0x3000, 0x2000,
+                                                    false, e1) ==
+                      LATA_DIRECT_SPAN_REJECTED_DELTA,
+                  "an unwarmed second leaf rejects the cross-leaf span");
+            map_page_16k(m, l1, va + 0x4000, pa + 0x4000, false, false);
+            CHECK(lata_guest_mem_probe(env, va + 0x4000, 4, false, false) ==
+                      LATA_MEM_OK,
+                  "the second leaf warms");
+            e1 = policy2->epoch(env);
+            CHECK(lata_guest_mem_direct_admit_delta(env, va + 0x3000, 0x2000,
+                                                    false, e1) !=
+                      LATA_DIRECT_SPAN_REJECTED_DELTA,
+                  "two warm contiguous leaves admit the cross-leaf span");
+
+            /* A leaf mapped off the RAM array is not a RAM window: the
+             * checked path reports unmapped and the fast path must not turn
+             * the mapping into a host address. */
+            map_page_16k(m, l1, va + 0x8000, UINT64_C(0x04000000), false,
+                         false);
+            CHECK(lata_guest_mem_probe(env, va + 0x8000, 4, false, false) ==
+                      LATA_MEM_FAULT_UNMAPPED,
+                  "a leaf mapped off the RAM array reports unmapped");
+            e1 = policy2->epoch(env);
+            CHECK(lata_guest_mem_direct_admit_delta(env, va + 0x8000, 8,
+                                                    false, e1) ==
+                      LATA_DIRECT_SPAN_REJECTED_DELTA,
+                  "a mapped-but-not-RAM leaf is never admitted");
+        }
+
         /* Restore the 4 KiB configuration for the direct-span checks that
          * follow (they probe TCR-configured geometry). */
         lata_machine_sysreg_write(m, 0, LATA_SYSREG_TTBR0_EL1, l0);
