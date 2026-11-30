@@ -2511,12 +2511,12 @@ static bool decode_insn32(DisasContext *ctx, uint32_t insn)
                     break;
                 case 0x00000800:
                     /* ..111000 000..... ....10.. ........ */
-                    /* ../target/arm/tcg/a64.decode:359 */
+                    /* ../target/arm/tcg/a64.decode:359 - STTR (opc=00) */
                     decode_insn32_extract_ldst_imm_user(ctx, &(ctx->arg).f_ldst_imm, insn);
                     ctx->arg.f_ldst_imm.ext = 0;
                     ctx->arg.f_ldst_imm.sign = 0;
                     ctx->arg.f_ldst_imm.sz = extract32(insn, 30, 2);
-                    ctx->insn_type = AARCH64_A64_STR_i;
+                    ctx->insn_type = AARCH64_A64_STTR;
                     return true;
                     break;
                 case 0x00400000:
@@ -2562,7 +2562,7 @@ static bool decode_insn32(DisasContext *ctx, uint32_t insn)
                     }
                     break;
                 case 0x00400800:
-                    /* ..111000 010..... ....10.. ........ */
+                    /* ..111000 010..... ....10.. ........ - LDTR (opc=01) */
                     decode_insn32_extract_ldst_imm_user(ctx, &(ctx->arg).f_ldst_imm, insn);
                     switch ((insn >> 30) & 0x3) {
                     case 0x0:
@@ -2571,7 +2571,7 @@ static bool decode_insn32(DisasContext *ctx, uint32_t insn)
                         ctx->arg.f_ldst_imm.ext = 1;
                         ctx->arg.f_ldst_imm.sign = 0;
                         ctx->arg.f_ldst_imm.sz = 0;
-                        ctx->insn_type = AARCH64_A64_LDR_i;
+                        ctx->insn_type = AARCH64_A64_LDTR;
                         return true;
                         break;
                     case 0x1:
@@ -2646,7 +2646,7 @@ static bool decode_insn32(DisasContext *ctx, uint32_t insn)
                     }
                     break;
                 case 0x00800800:
-                    /* ..111000 100..... ....10.. ........ */
+                    /* ..111000 100..... ....10.. ........ - LDTRSW/LDTRSB (opc=10) */
                     decode_insn32_extract_ldst_imm_user(ctx, &(ctx->arg).f_ldst_imm, insn);
                     switch ((insn >> 30) & 0x3) {
                     case 0x0:
@@ -2655,7 +2655,7 @@ static bool decode_insn32(DisasContext *ctx, uint32_t insn)
                         ctx->arg.f_ldst_imm.ext = 0;
                         ctx->arg.f_ldst_imm.sign = 1;
                         ctx->arg.f_ldst_imm.sz = 0;
-                        ctx->insn_type = AARCH64_A64_LDR_i;
+                        ctx->insn_type = AARCH64_A64_LDTR;
                         return true;
                         break;
                     case 0x1:
@@ -2703,7 +2703,7 @@ static bool decode_insn32(DisasContext *ctx, uint32_t insn)
                     }
                     break;
                 case 0x00c00800:
-                    /* ..111000 110..... ....10.. ........ */
+                    /* ..111000 110..... ....10.. ........ - LDTRSH (opc=11) */
                     decode_insn32_extract_ldst_imm_user(ctx, &(ctx->arg).f_ldst_imm, insn);
                     switch ((insn >> 30) & 0x3) {
                     case 0x0:
@@ -2712,7 +2712,7 @@ static bool decode_insn32(DisasContext *ctx, uint32_t insn)
                         ctx->arg.f_ldst_imm.ext = 1;
                         ctx->arg.f_ldst_imm.sign = 1;
                         ctx->arg.f_ldst_imm.sz = 0;
-                        ctx->insn_type = AARCH64_A64_LDR_i;
+                        ctx->insn_type = AARCH64_A64_LDTR;
                         return true;
                         break;
                     case 0x1:

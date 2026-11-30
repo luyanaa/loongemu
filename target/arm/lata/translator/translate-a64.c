@@ -4303,6 +4303,66 @@ static bool lata_emit_guest_mem_store_call(DisasContext *s, IR2_OPND value,
     return true;
 }
 
+/* The LDTR/STTR forms: always the checked provider path (a direct span's
+ * proof is against the privileged view), via the provider's unpriv ops. */
+static bool lata_emit_guest_mem_load_unpriv_call(DisasContext *s, IR2_OPND dst,
+                                                 IR2_OPND addr_reg,
+                                                 int64_t offset, size_t size,
+                                                 bool is_signed)
+{
+    IR2_OPND vaddr = ra_alloc_itemp();
+    IR2_OPND ok_lbl = ir2_opnd_new_type(IR2_OPND_LABEL);
+
+    li_d(vaddr, offset);
+    la_add_d(vaddr, addr_reg, vaddr);
+    lata_emit_mem_call_prologue(vaddr, vaddr, false);
+    ra_free_temp(vaddr);
+
+    lata_gen_call_helper_prologue(tcg_ctx);
+    la_mov64(a0_ir2_opnd, env_ir2_opnd);
+    la_ld_d(a1_ir2_opnd, sp_ir2_opnd, 48);
+    li_d(a2_ir2_opnd, (int64_t)size);
+    li_d(a3_ir2_opnd, is_signed ? 1 : 0);
+    la_addi_d(a4_ir2_opnd, sp_ir2_opnd, 56);
+    li_d(t0_ir2_opnd, (uint64_t)lata_guest_mem_load_unpriv);
+    la_jirl(ra_ir2_opnd, t0_ir2_opnd, 0);
+    la_beqz(a0_ir2_opnd, ok_lbl);
+    lata_emit_mem_call_fault(s, a0_ir2_opnd, false);
+    la_label(ok_lbl);
+    lata_gen_call_helper_epilogue(tcg_ctx);
+    la_ld_d(dst, sp_ir2_opnd, 56);
+    lata_emit_mem_call_epilogue();
+    return true;
+}
+
+static bool lata_emit_guest_mem_store_unpriv_call(DisasContext *s,
+                                                  IR2_OPND value,
+                                                  IR2_OPND addr_reg,
+                                                  int64_t offset, size_t size)
+{
+    IR2_OPND vaddr = ra_alloc_itemp();
+    IR2_OPND ok_lbl = ir2_opnd_new_type(IR2_OPND_LABEL);
+
+    li_d(vaddr, offset);
+    la_add_d(vaddr, addr_reg, vaddr);
+    lata_emit_mem_call_prologue(vaddr, value, true);
+    ra_free_temp(vaddr);
+
+    lata_gen_call_helper_prologue(tcg_ctx);
+    la_mov64(a0_ir2_opnd, env_ir2_opnd);
+    la_ld_d(a1_ir2_opnd, sp_ir2_opnd, 48);
+    li_d(a2_ir2_opnd, (int64_t)size);
+    la_ld_d(a3_ir2_opnd, sp_ir2_opnd, 56);
+    li_d(t0_ir2_opnd, (uint64_t)lata_guest_mem_store_unpriv);
+    la_jirl(ra_ir2_opnd, t0_ir2_opnd, 0);
+    la_beqz(a0_ir2_opnd, ok_lbl);
+    lata_emit_mem_call_fault(s, a0_ir2_opnd, true);
+    la_label(ok_lbl);
+    lata_gen_call_helper_epilogue(tcg_ctx);
+    lata_emit_mem_call_epilogue();
+    return true;
+}
+
 /*
  * Provider-mediated 16-byte (SIMD/vector) access.
  *
@@ -4818,6 +4878,61 @@ static void assist_trans_STR_i(DisasContext *s, IR2_OPND *reg_t, IR2_OPND *reg_n
         lata_unallocated_encoding(s);
         return;
     }
+}
+
+/*
+ * LDTR / STTR: the unprivileged forms. No writeback, unsigned imm9 offset,
+ * the access is performed with the EL0 view of the mapping (UAO restores
+ * the privileged view; PAN does not apply). Always the checked provider
+ * path: a direct span's proof is against the privileged view, and the
+ * unpriv decision belongs to the provider's load_unpriv/store_unpriv.
+ */
+static bool trans_STTR(DisasContext *s)
+{
+    arg_ldst_imm *a = &(s->arg.f_ldst_imm);
+    uint64_t offset = (uint64_t)a->imm & 0x1ffu; /* unsigned imm9 */
+    uint64_t sz = a->sz;
+
+    IR2_OPND reg_n = alloc_gpr_src_sp(a->rn);
+    IR2_OPND reg_t = alloc_gpr_src(a->rt);
+
+    if (clearGprHigh && arm_la_map[a->rn] >= 0) {
+        clear_gpr_high(a->rn);
+    }
+    if (clearGprHigh && a->sz == 3 && arm_la_map[a->rt] >= 0 && a->rt != 31) {
+        clear_gpr_high(a->rt);
+    }
+    lata_clean_data_tbi(s, &reg_n, &reg_n, s->tbid);
+    lata_emit_guest_mem_store_unpriv_call(s, reg_t, reg_n, (int64_t)offset,
+                                          (size_t)1u << sz);
+    free_alloc_gpr(reg_n);
+    free_alloc_gpr(reg_t);
+    return true;
+}
+
+static bool trans_LDTR(DisasContext *s)
+{
+    arg_ldst_imm *a = &(s->arg.f_ldst_imm);
+    uint64_t offset = (uint64_t)a->imm & 0x1ffu; /* unsigned imm9 */
+    uint64_t sz = a->sz;
+    bool sign = a->sign != 0;
+
+    IR2_OPND reg_n = alloc_gpr_src_sp(a->rn);
+    IR2_OPND reg_t = alloc_gpr_dst(a->rt);
+
+    if (clearGprHigh && arm_la_map[a->rn] >= 0) {
+        clear_gpr_high(a->rn);
+    }
+    if (clearGprHigh && sz == 3 && arm_la_map[a->rt] >= 0 && a->rt != 31) {
+        clear_gpr_high(a->rt);
+    }
+    lata_clean_data_tbi(s, &reg_n, &reg_n, s->tbid);
+    lata_emit_guest_mem_load_unpriv_call(s, reg_t, reg_n, (int64_t)offset,
+                                         (size_t)1u << sz, sign);
+    store_gpr_dst(a->rt, reg_t);
+    free_alloc_gpr(reg_n);
+    free_alloc_gpr(reg_t);
+    return true;
 }
 
 static bool trans_STR_i(DisasContext *s)
@@ -20864,6 +20979,7 @@ static bool (*translate_functions[])(DisasContext *) = {
     TRANS_FUNC_GEN(AARCH64_A64_LDR, LDR),
     TRANS_FUNC_GEN(AARCH64_A64_LDRA, LDRA),
     TRANS_FUNC_GEN(AARCH64_A64_LDR_i, LDR_i),
+    TRANS_FUNC_GEN(AARCH64_A64_LDTR, LDTR),
     TRANS_FUNC_GEN(AARCH64_A64_LDR_v, LDR_v),
     TRANS_FUNC_GEN(AARCH64_A64_LDR_v_i, LDR_v_i),
     TRANS_FUNC_GEN(AARCH64_A64_LDSET, LDSET),
@@ -20914,6 +21030,7 @@ static bool (*translate_functions[])(DisasContext *) = {
     TRANS_FUNC_GEN(AARCH64_A64_STP_v, STP_v),
     TRANS_FUNC_GEN(AARCH64_A64_STR, STR),
     TRANS_FUNC_GEN(AARCH64_A64_STR_i, STR_i),
+    TRANS_FUNC_GEN(AARCH64_A64_STTR, STTR),
     TRANS_FUNC_GEN(AARCH64_A64_STR_v, STR_v),
     TRANS_FUNC_GEN(AARCH64_A64_STR_v_i, STR_v_i),
     TRANS_FUNC_GEN(AARCH64_A64_STXP, STXP),

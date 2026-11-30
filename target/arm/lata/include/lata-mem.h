@@ -101,6 +101,17 @@ typedef struct LataGuestMemOps {
     LataGuestMemStatus (*store_bytes)(CPUARMState *env, uint64_t vaddr,
                                       const void *src, size_t size);
     /*
+     * Unprivileged (LDTR/STTR) accesses: performed with the EL0 view of the
+     * mapping. NULL means the provider has no permission model to violate -
+     * the wrappers fall back to load/store (the bare-metal identity
+     * harness); a provider with an MMU must implement them.
+     */
+    LataGuestMemStatus (*load_unpriv)(CPUARMState *env, uint64_t vaddr,
+                                      size_t size, bool is_signed,
+                                      uint64_t *out_value);
+    LataGuestMemStatus (*store_unpriv)(CPUARMState *env, uint64_t vaddr,
+                                       size_t size, uint64_t value);
+    /*
      * Declared environment property, not a probe result: the loader maps every
      * guest VA at the same host address and applies no permission model of its
      * own.  Only the bare-metal harness may claim this; a custom provider
@@ -129,6 +140,15 @@ LataGuestMemStatus lata_guest_mem_load(CPUARMState *env, uint64_t vaddr,
                                        uint64_t *out_value);
 LataGuestMemStatus lata_guest_mem_store(CPUARMState *env, uint64_t vaddr,
                                         size_t size, uint64_t value);
+/* The LDTR/STTR form: the access uses the EL0 view of the mapping (UAO=1
+ * restores the EL1 view); PAN does not apply. Providers without an unpriv
+ * opinion fall back to load/store. */
+LataGuestMemStatus lata_guest_mem_load_unpriv(CPUARMState *env, uint64_t vaddr,
+                                              size_t size, bool is_signed,
+                                              uint64_t *out_value);
+LataGuestMemStatus lata_guest_mem_store_unpriv(CPUARMState *env,
+                                               uint64_t vaddr, size_t size,
+                                               uint64_t value);
 
 /* Direct-access contract. `available()` gates code generation: when it is
  * false the lowering must not emit an inline host access at all. */

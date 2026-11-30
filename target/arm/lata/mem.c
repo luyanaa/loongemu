@@ -250,6 +250,31 @@ LataGuestMemStatus lata_guest_mem_store(CPUARMState *env, uint64_t vaddr,
     return ops->store(env, vaddr, size, value);
 }
 
+LataGuestMemStatus lata_guest_mem_load_unpriv(CPUARMState *env, uint64_t vaddr,
+                                              size_t size, bool is_signed,
+                                              uint64_t *out_value)
+{
+    const LataGuestMemOps *ops = lata_get_guest_mem_ops();
+
+    if (ops != NULL && ops->load_unpriv != NULL) {
+        return ops->load_unpriv(env, vaddr, size, is_signed, out_value);
+    }
+    /* No unpriv opinion: the provider has no permission model to violate. */
+    return ops->load(env, vaddr, size, is_signed, out_value);
+}
+
+LataGuestMemStatus lata_guest_mem_store_unpriv(CPUARMState *env,
+                                               uint64_t vaddr, size_t size,
+                                               uint64_t value)
+{
+    const LataGuestMemOps *ops = lata_get_guest_mem_ops();
+
+    if (ops != NULL && ops->store_unpriv != NULL) {
+        return ops->store_unpriv(env, vaddr, size, value);
+    }
+    return ops->store(env, vaddr, size, value);
+}
+
 static const LataGuestMemDirectPolicy *direct_policy(void)
 {
     const LataGuestMemOps *ops = lata_get_guest_mem_ops();

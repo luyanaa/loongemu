@@ -141,9 +141,11 @@ static LataGuestMemStatus walk_status(Arm64WalkResult r)
     }
 }
 
-/* PSTATE.PAN (bit 23): when set at EL1, data accesses to pages the mapping
- * grants EL0 are permission faults, whatever the EL1 rights say. */
+/* PSTATE.PAN (bit 23): when set at EL1, privileged data accesses to pages
+ * the mapping grants EL0 are permission faults, whatever the EL1 rights say.
+ * PSTATE.UAO (bit 25): unprivileged LDTR/STTR accesses use the EL1 view. */
 #define LATA_PSTATE_PAN (UINT32_C(1) << 23)
+#define LATA_PSTATE_UAO (UINT32_C(1) << 25)
 
 static uint32_t access_bits(size_t size, bool is_write, uint64_t vaddr)
 {
@@ -162,23 +164,30 @@ static uint32_t access_bits(size_t size, bool is_write, uint64_t vaddr)
 static LataGuestMemStatus translate_one(LataMachine *m, CPUARMState *env,
                                         uint32_t cpu, uint64_t vaddr,
                                         size_t size, bool is_write,
-                                        uint64_t *pa)
+                                        bool is_unpriv, uint64_t *pa)
 {
     uint32_t need = is_write ? (ARM64_ACCESS_WRITE | ARM64_ACCESS_READ)
                              : ARM64_ACCESS_READ;
     uint64_t page_end = (vaddr & ~UINT64_C(0xfff)) + 0x1000u;
+    /* LDTR/STTR see the EL0 view of the mapping unless UAO restores the
+     * privileged one; PAN does not apply to them. */
+    bool user_view = is_unpriv && (env->pstate & LATA_PSTATE_UAO) == 0;
 
     if (vaddr + size > page_end) {
         return LATA_MEM_FAULT_ALIGNMENT; /* caller splits cross-page spans */
     }
     /* PAN gates both the hit and the walk path: it can flip mid-TB, so the
      * check must not be folded into the cached permission word alone. */
-    if ((env->pstate & LATA_PSTATE_PAN) != 0 &&
+    if (!is_unpriv && (env->pstate & LATA_PSTATE_PAN) != 0 &&
         (softtlb_el0_perm(cpu, vaddr) & need &
          (ARM64_ACCESS_READ | ARM64_ACCESS_WRITE)) != 0) {
         return LATA_MEM_FAULT_PERMISSION;
     }
-    if (softtlb_hit(cpu, vaddr, need)) {
+    if (softtlb_hit(cpu, vaddr, need) &&
+        (!user_view ||
+         (softtlb_el0_perm(cpu, vaddr) & need &
+          (ARM64_ACCESS_READ | ARM64_ACCESS_WRITE)) ==
+             (need & (ARM64_ACCESS_READ | ARM64_ACCESS_WRITE)))) {
         *pa = softtlb_pa(cpu, vaddr);
         return LATA_MEM_OK;
     }
@@ -195,10 +204,16 @@ static LataGuestMemStatus translate_one(LataMachine *m, CPUARMState *env,
         if (r != ARM64_WALK_OK) {
             return walk_status(r);
         }
-        if ((env->pstate & LATA_PSTATE_PAN) != 0 &&
+        if (!is_unpriv && (env->pstate & LATA_PSTATE_PAN) != 0 &&
             (tr.el0_perm & need &
              (ARM64_ACCESS_READ | ARM64_ACCESS_WRITE)) != 0) {
             return LATA_MEM_FAULT_PERMISSION; /* PAN: do not fill the TLB */
+        }
+        if (user_view &&
+            (tr.el0_perm & need &
+             (ARM64_ACCESS_READ | ARM64_ACCESS_WRITE)) !=
+                (need & (ARM64_ACCESS_READ | ARM64_ACCESS_WRITE))) {
+            return LATA_MEM_FAULT_PERMISSION; /* unpriv, denied at EL0 */
         }
         softtlb_fill(cpu, vaddr, &tr);
         *pa = softtlb_pa(cpu, vaddr);
@@ -228,7 +243,7 @@ static uint8_t *ram_ptr(LataMachine *m, uint64_t pa, size_t size)
 static LataGuestMemStatus mmu_access(LataMachine *m, CPUARMState *env,
                                      uint32_t cpu, uint64_t vaddr, size_t size,
                                      bool is_write, bool is_exec,
-                                     uint64_t *host_p)
+                                     bool is_unpriv, uint64_t *host_p)
 {
     LataGuestMemStatus st;
     uint64_t pa = 0;
@@ -249,7 +264,8 @@ static LataGuestMemStatus mmu_access(LataMachine *m, CPUARMState *env,
                           ? vaddr + size
                           : page + 0x1000u;
 
-        st = translate_one(m, env, cpu, lo, (size_t)(hi - lo), is_write, &pa);
+        st = translate_one(m, env, cpu, lo, (size_t)(hi - lo), is_write,
+                           is_unpriv, &pa);
         if (st != LATA_MEM_OK) {
             return st;
         }
@@ -258,7 +274,7 @@ static LataGuestMemStatus mmu_access(LataMachine *m, CPUARMState *env,
     st = translate_one(m, env, cpu, vaddr,
                        (size_t)(LATA_MMU_MIN(vaddr + size,
                                              first_page + 0x1000u) - vaddr),
-                       is_write, &pa);
+                       is_write, is_unpriv, &pa);
     if (st != LATA_MEM_OK) {
         return st;
     }
@@ -315,6 +331,7 @@ static LataGuestMemStatus mmu_probe(CPUARMState *env, uint64_t vaddr,
      * instruction-bit detail the lowering applies before calling. */
     (void)clean_tbi;
     return mmu_access(m, env, env->hartid, vaddr, size, is_write, false,
+                           false,
                       &host);
 }
 
@@ -354,7 +371,8 @@ static LataGuestMemStatus mmu_load(CPUARMState *env, uint64_t vaddr,
         *out_value = val;
         return LATA_MEM_OK;
     }
-    st = mmu_access(m, env, env->hartid, vaddr, size, false, false, &host);
+    st = mmu_access(m, env, env->hartid, vaddr, size, false, false, false,
+                        &host);
     if (st != LATA_MEM_OK) {
         return st;
     }
@@ -404,7 +422,8 @@ static LataGuestMemStatus mmu_store(CPUARMState *env, uint64_t vaddr,
         }
         return LATA_MEM_OK;
     }
-    st = mmu_access(m, env, env->hartid, vaddr, size, true, false, &host);
+    st = mmu_access(m, env, env->hartid, vaddr, size, true, false, false,
+                        &host);
     if (st != LATA_MEM_OK) {
         return st;
     }
@@ -437,7 +456,8 @@ static LataGuestMemStatus mmu_load_bytes(CPUARMState *env, uint64_t vaddr,
         return LATA_MEM_OK;
     }
     /* Walk the whole span, then copy. */
-    st = mmu_access(m, env, env->hartid, vaddr, size, false, false, &host);
+    st = mmu_access(m, env, env->hartid, vaddr, size, false, false, false,
+                        &host);
     if (st != LATA_MEM_OK) {
         return st;
     }
@@ -469,7 +489,8 @@ static LataGuestMemStatus mmu_store_bytes(CPUARMState *env, uint64_t vaddr,
         memcpy(ip, src, size);
         return LATA_MEM_OK;
     }
-    st = mmu_access(m, env, env->hartid, vaddr, size, true, false, &host);
+    st = mmu_access(m, env, env->hartid, vaddr, size, true, false, false,
+                        &host);
     if (st != LATA_MEM_OK) {
         return st;
     }
@@ -477,6 +498,103 @@ static LataGuestMemStatus mmu_store_bytes(CPUARMState *env, uint64_t vaddr,
         return LATA_MEM_FAULT_TRANSLATION;
     }
     memcpy((void *)(uintptr_t)host, src, size);
+    return LATA_MEM_OK;
+}
+
+/* ---- LDTR/STTR: the unprivileged access forms ---------------------------
+ *
+ * Same walk, EL0 view: the permission decision reads the mapping's
+ * el0_perm (unless UAO restores the privileged view); PAN does not apply.
+ * The SoftTLB entry keeps the privileged perm word - the unpriv decision
+ * is made against the el0_perm carried alongside it.
+ */
+static LataGuestMemStatus mmu_load_unpriv(CPUARMState *env, uint64_t vaddr,
+                                          size_t size, bool is_signed,
+                                          uint64_t *out_value)
+{
+    LataMachine *m = g_mmu_machine;
+    uint64_t host = 0;
+    LataGuestMemStatus st;
+    uint64_t val = 0;
+    const volatile uint8_t *p;
+
+    if (m == NULL || !mmu_on(env)) {
+        /* Identity model: the default access form (no permission model). */
+        return mmu_load(env, vaddr, size, is_signed, out_value);
+    }
+    st = mmu_access(m, env, env->hartid, vaddr, size, false, false, true,
+                    &host);
+    if (st != LATA_MEM_OK) {
+        return st;
+    }
+    p = (const volatile uint8_t *)(uintptr_t)host;
+    switch (size) {
+    case 1:
+        val = p[0];
+        if (is_signed) {
+            val = (uint64_t)(int64_t)(int8_t)val;
+        }
+        break;
+    case 2:
+        val = (uint64_t)p[0] | ((uint64_t)p[1] << 8);
+        if (is_signed) {
+            val = (uint64_t)(int64_t)(int16_t)val;
+        }
+        break;
+    case 4:
+        val = (uint64_t)p[0] | ((uint64_t)p[1] << 8) |
+              ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24);
+        if (is_signed) {
+            val = (uint64_t)(int64_t)(int32_t)val;
+        }
+        break;
+    default:
+        for (unsigned i = 0; i < 8; ++i) {
+            val |= (uint64_t)p[i] << (8u * i);
+        }
+        break;
+    }
+    *out_value = val;
+    return LATA_MEM_OK;
+}
+
+static LataGuestMemStatus mmu_store_unpriv(CPUARMState *env, uint64_t vaddr,
+                                           size_t size, uint64_t value)
+{
+    LataMachine *m = g_mmu_machine;
+    uint64_t host = 0;
+    LataGuestMemStatus st;
+    volatile uint8_t *p;
+
+    if (m == NULL || !mmu_on(env)) {
+        return mmu_store(env, vaddr, size, value);
+    }
+    st = mmu_access(m, env, env->hartid, vaddr, size, true, false, true,
+                    &host);
+    if (st != LATA_MEM_OK) {
+        return st;
+    }
+    p = (volatile uint8_t *)(uintptr_t)host;
+    switch (size) {
+    case 1:
+        p[0] = (uint8_t)value;
+        break;
+    case 2:
+        p[0] = (uint8_t)value;
+        p[1] = (uint8_t)(value >> 8);
+        break;
+    case 4:
+        p[0] = (uint8_t)value;
+        p[1] = (uint8_t)(value >> 8);
+        p[2] = (uint8_t)(value >> 16);
+        p[3] = (uint8_t)(value >> 24);
+        break;
+    default:
+        for (unsigned i = 0; i < 8; ++i) {
+            p[i] = (uint8_t)(value >> (8u * i));
+        }
+        break;
+    }
     return LATA_MEM_OK;
 }
 
@@ -601,6 +719,8 @@ const LataGuestMemOps lata_machine_guest_mem_ops = {
     .load = mmu_load,
     .store = mmu_store,
     .direct = &g_machine_direct_policy,
+    .load_unpriv = mmu_load_unpriv,
+    .store_unpriv = mmu_store_unpriv,
     .load_bytes = mmu_load_bytes,
     .store_bytes = mmu_store_bytes,
     .va_is_hpa_identity = false,
@@ -639,7 +759,8 @@ uint32_t lata_guest_ldl(uint64_t addr)
         return (uint32_t)ip[0] | ((uint32_t)ip[1] << 8) |
                ((uint32_t)ip[2] << 16) | ((uint32_t)ip[3] << 24);
     }
-    if (mmu_access(m, env, env->hartid, addr, 4, false, true, &host) !=
+    if (mmu_access(m, env, env->hartid, addr, 4, false, true, false,
+                           &host) !=
         LATA_MEM_OK) {
         return 0; /* fetch fault: the dispatcher's own path reports it */
     }
@@ -766,7 +887,7 @@ void lata_sysreg_write_hook(CPUARMState *env, const char *name, uint64_t value)
         for (i = 0; i < LATA_DC_ZVA_LINE; i += 8) {
             uint64_t host = 0;
 
-            if (mmu_access(m, e, e->hartid, va + i, 8, true, false,
+            if (mmu_access(m, e, e->hartid, va + i, 8, true, false, false,
                            &host) == LATA_MEM_OK) {
                 memset((void *)(uintptr_t)host, 0, 8);
             } else {
