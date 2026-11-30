@@ -162,19 +162,63 @@ policy written twice, owner-side safepoint integration with the machine's halt
 path, and cross-core invalidation once vCPUs run in parallel (that last one is
 listed under 2.2 SMP).
 
-Still open on this line: reusing LATR's arena implementation rather than the same
-policy written twice, owner-side safepoint integration with the machine's halt
-path, and cross-core invalidation once vCPUs run in parallel (that last one is
-listed under 2.2 SMP).
+### 2.1a Linux/SBSA constraint audit (evidence from a real guest, 2026-11-30)
 
-Rest of the LATA route:
+The reference environment was proven working end to end: the system QEMU's
+`edk2-aarch64-code.fd` (stable202408) boots a real Alpine 3.20 arm64 userspace
+to the `ttyAMA0` login prompt through the kernel's EFI stub
+(`tools/uefi-aarch64/boot_linux.sh`, ~2.5 min). The reference DTB is one
+`-M virt,dumpdtb` away, and the guest's feature surface was read from the
+kernel's own config (`config-6.6.134-0-virt`, fetched from the Alpine CDN):
+
+| kernel fact (measured) | consequence for LATA |
+|---|---|
+| `ARM64_4K_PAGES`, `VA_BITS_48`, `PA_BITS_48` | the 4 KiB stage-1 walker is the right granule; no 16K/64K work needed |
+| `ARM_PSCI_FW=y`, `EFI=y`, `RTC_DRV_EFI=y` | SBBR path wants PSCI + UEFI runtime; the DT path can defer both (spin-table boots, PSCI still needed for SYSTEM_OFF/RESET/CPU_ON) |
+| `ARM_GIC_V2=y` + `V3=y` | kernel picks by DT compatible; LATA's GIC-400 DT node is enough |
+| `ARM_ARCH_TIMER=y` (+ evtstream) | timer PPIs must actually fire, not just read correctly |
+| `LSE_ATOMICS`, `SVE`, `PAN`, `EPAN`, `MTE`, `BTI`, `PTR_AUTH` all `=y` | all runtime-detected through ID registers - the profile decides, the kernel obeys |
+| `SERIAL_AMBA_PL011=y`, `EFI_GENERIC_STUB` | console and fw-cfg delivery match the reference boot |
+
+Auditing LATA against that (source-verifiable gaps, in priority order):
+
+| priority | gap | evidence |
+|---|---|---|
+| P0 | **ID/CPU sysregs absent**: `g_sysreg_table` (sysreg-lookup.c, 29 entries) has no MIDR_EL1/MPIDR_EL1/ID_AA64PFR0/ISAR0/MMFR0 - MRS reads them as 0 via the NULL-reginfo no-op. MPIDR=0 on every hart duplicates CPU ids; MMFR0.PARange=0 tells the kernel 32-bit PA (it configured PA_BITS_48) | `grep MIDR sysreg-lookup.c` is empty |
+| P0 | **IRQ injection missing**: `dispatch_once` (lata_machine.c:979) never converts GIC pending into a guest IRQ exception, and the loop has no WFI - the idle kernel would spin and the timer PPI would never preempt | no `take_exception(...IRQ)` outside the host-fault path |
+| P0 | **kernel-load API is a stub**: `lata_machine_load_kernel` places bytes at KERNEL_BASE but there is no initrd loading, no `/chosen/initrd-start/end`, and no boot entry that takes cmdline from DTB `bootargs` (the FDT hardcodes console strings) | no `initrd` hits in lata_machine.c |
+| P1 | **reservation is the host's LLbit**: LDXR/STXR lower to `la_ll/la_sc` (translate-a64.c:2864+); another vCPU's plain store does not break it - the guest's spinlocks corrupt under SMP | `grep la_ll translate-a64.c` |
+| P1 | **PSCI 0.2**: not implemented (no SMC conduit, no /psci node); spin-table covers bring-up but SYSTEM_OFF/RESET and CPU hotplug need PSCI | no `psci` in lata_machine.c |
+| P2 | MRS of absent registers returns 0 silently instead of UNDEFINED - acceptable while the profile says armv8.0 with everything absent, wrong once anything is advertised | helper_lookup_cp_reg returns NULL -> no-op |
+| P2 | UEFI runtime layer (for SBBR): not started; the DT/EL1 boot path does not need it | - |
+
+Next round (one list, smallest bootable slice first):
+
+1. **CPU profile + ID sysregs** - a single `armv8-base` profile that synthesizes
+   MIDR/MPIDR (per-hart Aff0)/ID_AA64\* from one place; MMFR0 claims 48-bit PA,
+   TGran4 supported, everything else 0. This unblocks the kernel's early feature
+   detection and SMP cpu-id assignment.
+2. **IRQ + WFI in the dispatch loop** - GIC pending (+enabled, +!DAIF.I) raises
+   the EL1 IRQ vector at the block boundary; WFI parks until the timer PPI or
+   an SGI. The timer already computes `irq_asserted` - wire it through.
+3. **Kernel boot API** - `lata_machine_load_initrd()`, DTB `/chosen/initrd-start/end`,
+   bootargs passed by the embedder instead of hardcoded; then aim the harness at
+   `vmlinuz-virt` + `initramfs-virt` (Alpine netboot artifacts, 35 MB) and chase
+   earlycon output as the first milestone.
+4. **Global reservation monitor** - move the exclusive state next to the machine's
+   memory so any other vCPU's store to the reserved word clears it; LL/SC stays
+   as the fast path only where provably safe.
+5. **PSCI 0.2 + conduit** - CPU_ON/OFF/AFFINITY_INFO/SYSTEM_OFF/RESET, hvc
+   conduit, /psci node; switch the DTB enable-method to psci once it works.
+
+Non-goals for that round: PCIe (kernel boots without a host bridge), SBSA
+watchdog, GICv3/ITS, UEFI runtime services (the DT boot path does not use them),
+16K/64K granules (Alpine is 4K).
+
+Rest of the LATA route (unchanged items beyond the Linux slice):
 
 | priority | work |
 |---|---|
-| P0 | arena bounds, reclaim, SMC, I-cache sync ownership |
-| P0 | host fault -> precise guest PC / register recovery - **done**: `lata_host_fault()` resolves, decides with the shared rule, replays bindings and sets `env->pc` |
-| P1 | AArch64 Linux boot contract: EL1, GIC, generic timer - **EL/vector delivery done** (`lata_take_exception`: ESR/ELR/SPSR/PSTATE latched, VBAR+0x400 from EL0 and +0x200 from EL1, DAIF masked); GIC and generic timer still open |
-| P1 | exclusive monitor, LSE atomics, SMP validation |
 | P1 | SVE, FPCR/FPSR, exception and rounding semantics |
 | P2 | lazy NZCV, CSEL/B.cond fusion |
 | P2 | TB chaining, cross-TB register residency |
