@@ -447,4 +447,12 @@ void lata_ftemp_pool_snapshot(LataContext *ctx, LataIr2Snapshot *snap);
 void lata_ftemp_pool_rollback(LataContext *ctx, const LataIr2Snapshot *snap);
 void lata_ir2_snapshot_rollback(const LataIr2Snapshot *snap);
 
+/* Sysreg side-effect hooks (sysreg-lookup.c; the machine overrides them).
+ * Read hook: the live counter / timer registers; write hook: the MMU
+ * configuration registers' SoftTLB invalidation, the TLBI encodings and the
+ * timer register side effects. */
+uint64_t lata_sysreg_read_hook(CPUARMState *env, const char *name);
+void lata_sysreg_write_hook(CPUARMState *env, const char *name,
+                            uint64_t value);
+
 #endif

@@ -20,7 +20,27 @@
 
 #include "loongemu/lata-machine.h"
 #include "loongemu/arm64_paging.h"
+#include "cpregs.h"
 #include "../target/arm/lata/include/lata-mem.h"
+
+/* The cp-reg helpers (defined strongly in target/arm/lata/sysreg-lookup.c;
+ * the declarations the emitted helper calls are compiled against are the
+ * empty old-style ones in lata/compat/include/exec/helper-proto.h). */
+const ARMCPRegInfo *helper_lookup_cp_reg(CPUARMState *env, uint32_t key);
+uint64_t helper_get_cp_reg64(CPUARMState *env, const ARMCPRegInfo *ri);
+void helper_set_cp_reg64(CPUARMState *env, const ARMCPRegInfo *ri,
+                         uint64_t value);
+
+/* Same XOR form as ENCODE_AA64_CP_REG (target/arm/tcg/translate.h). */
+#define T_KEY(op0, op1, crn, crm, op2)                                    \
+    ((int)(0) ^ ((crn) << 14) ^ ((crm) << 7) ^ ((op0) << 20) ^            \
+     ((op1) << 11) ^ ((op2) << 17))
+
+/* What the emitted helper calls do: lookup by key, then get/set. */
+static const ARMCPRegInfo *mmu_lookup(uint32_t key)
+{
+    return helper_lookup_cp_reg(NULL, key);
+}
 
 static int checks;
 static int failures;
@@ -254,6 +274,63 @@ int main(void)
         CHECK(lata_guest_mem_probe(env, high_va, 4, false, false) ==
                   LATA_MEM_FAULT_TRANSLATION,
               "a TTBR1 VA walks TTBR1's (empty) tables");
+    }
+
+    /* ---- MRS/MSR through the cp-reg helpers -------------------------- */
+    /* Every access goes through helper_lookup_cp_reg first, exactly like
+     * the emitted helper calls: key -> reginfo -> get/set. */
+    {
+        LataTimer *t = &m->cpu[0].timer;
+        const ARMCPRegInfo *ri;
+
+        /* SCTLR_EL1: the helper's field write lands in the env. */
+        ri = mmu_lookup(T_KEY(3, 0, 1, 0, 0));
+        CHECK(ri != NULL && strcmp(ri->name, "SCTLR_EL1") == 0,
+              "lookup resolves SCTLR_EL1");
+        helper_set_cp_reg64(env, ri, UINT64_C(0x1005));
+        CHECK(env->sctlr_el1 == UINT64_C(0x1005),
+              "helper MSR SCTLR_EL1 lands in the env");
+        CHECK(helper_get_cp_reg64(env, ri) == UINT64_C(0x1005),
+              "helper MRS SCTLR_EL1 reads it back");
+
+        /* An unknown key resolves to NULL (fail closed, no garbage). */
+        CHECK(mmu_lookup(T_KEY(3, 0, 15, 3, 7)) == NULL,
+              "an unregistered key resolves to NULL");
+
+        /* Timer: TVAL write -> CVAL = counter + (signed) TVAL; live
+         * counter reads; CTL round-trip keeps ISTATUS read-only. */
+        ri = mmu_lookup(T_KEY(3, 3, 14, 0, 0));
+        CHECK(ri != NULL, "lookup resolves CNTFRQ_EL0");
+        CHECK(helper_get_cp_reg64(env, ri) == lata_timer_read_cntfrq(t),
+              "MRS CNTFRQ_EL0 comes from the timer");
+        ri = mmu_lookup(T_KEY(3, 3, 14, 0, 1));
+        {
+            uint64_t before = helper_get_cp_reg64(env, ri);
+
+            lata_timer_advance(t, 10);
+            CHECK(helper_get_cp_reg64(env, ri) == before + 10,
+                  "MRS CNTPCT_EL0 tracks the virtual counter");
+        }
+        ri = mmu_lookup(T_KEY(3, 3, 14, 2, 0));
+        helper_set_cp_reg64(env, ri, 100);
+        CHECK(lata_timer_read_tval(t) == 100,
+              "MSR CNTP_TVAL_EL0 recomputes CVAL");
+        ri = mmu_lookup(T_KEY(3, 3, 14, 2, 2));
+        helper_set_cp_reg64(env, ri, UINT64_C(0x1234));
+        CHECK(lata_timer_read_cval(t) == UINT64_C(0x1234),
+              "MSR CNTP_CVAL_EL0 lands");
+        ri = mmu_lookup(T_KEY(3, 3, 14, 2, 1));
+        helper_set_cp_reg64(env, ri, LATA_TIMER_CTL_ENABLE);
+        CHECK(lata_timer_read_ctl(t) == LATA_TIMER_CTL_ENABLE,
+              "MSR CNTP_CTL_EL0 keeps ENABLE");
+        /* TLBI encodings: resolved and routed (generation bump); a read
+         * answers 0 and nothing crashes. */
+        ri = mmu_lookup(T_KEY(1, 0, 8, 7, 0));
+        CHECK(ri != NULL && strcmp(ri->name, "TLBI_VMALLE1") == 0,
+              "lookup resolves TLBI_VMALLE1");
+        helper_set_cp_reg64(env, ri, 0);
+        CHECK(helper_get_cp_reg64(env, ri) == 0,
+              "TLBI reads as zero and is routed");
     }
 
     printf("checks %d failures %d\n", checks, failures);

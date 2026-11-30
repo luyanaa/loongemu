@@ -145,6 +145,7 @@ test-lata-machine: build/test_lata_machine
 build/test_lata_machine: tests/test_lata_machine.c src/lata_machine.c \
                          src/lata_dispatch.c src/lata_gic.c src/lata_timer.c \
                          src/arm64_paging.c \
+                         target/arm/lata/sysreg-lookup.c \
                          target/arm/lata/lata-fdt.c \
                          include/loongemu/lata-machine.h \
                          include/loongemu/lata_dispatch.h \
@@ -160,7 +161,7 @@ build/test_lata_machine: tests/test_lata_machine.c src/lata_machine.c \
 	      -Ilata/compat -Ilatx/upstream/include -Itarget/arm/lata -Itarget/arm/lata/include \
 	      -Ishared/backend/loongarch/include -Ishared/pvir/include -I. \
 	      tests/test_lata_machine.c src/lata_machine.c src/lata_dispatch.c \
-	      src/lata_mmu.c src/arm64_paging.c \
+	      src/lata_mmu.c src/arm64_paging.c target/arm/lata/sysreg-lookup.c \
 	      src/tb_cache.c src/lata_gic.c src/lata_timer.c \
 	      target/arm/lata/lata.c target/arm/lata/lata-fdt.c \
 	      target/arm/lata/mem.c \
@@ -544,6 +545,7 @@ test-arm64-paging: build/test_arm64_paging
 # LATA Stage-1 MMU through the machine: sysregs -> SoftTLB -> walker -> RAM,
 # exercised through the translating guest mem-ops (data) and the fetch hook.
 build/test_lata_mmu: tests/test_lata_mmu.c src/lata_mmu.c src/lata_machine.c \
+                     target/arm/lata/sysreg-lookup.c \
                      src/lata_dispatch.c src/lata_gic.c src/lata_timer.c \
                      src/tb_cache.c src/arm64_paging.c \
                      target/arm/lata/lata.c target/arm/lata/lata-fdt.c \
@@ -572,6 +574,7 @@ build/test_lata_mmu: tests/test_lata_mmu.c src/lata_mmu.c src/lata_machine.c \
 	      -Itarget/arm/lata/include \
 	      -Ishared/backend/loongarch/include -Ishared/pvir/include -I. \
 	      tests/test_lata_mmu.c src/lata_mmu.c src/lata_machine.c \
+      target/arm/lata/sysreg-lookup.c \
 	      src/lata_dispatch.c src/lata_gic.c src/lata_timer.c \
 	      src/tb_cache.c src/arm64_paging.c \
 	      target/arm/lata/lata.c target/arm/lata/lata-fdt.c \
@@ -987,7 +990,8 @@ build/lata_gic_bare.o: src/lata_gic.c include/loongemu/lata_gic.h
 	$(CLANG) $(LATA_BARE_CFLAGS) -c $< -o $@
 
 build/lata_mmu_bare.o: src/lata_mmu.c include/loongemu/lata-machine.h \
-                       include/loongemu/arm64_paging.h
+                       include/loongemu/arm64_paging.h \
+                       target/arm/lata/sysreg-lookup.c
 	@mkdir -p build
 	$(CLANG) $(LATA_BARE_CFLAGS) -Iinclude -DLATA_MACHINE_NO_FETCH_HOOK -c $< -o $@
 

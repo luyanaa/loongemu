@@ -22,7 +22,8 @@ CFLAGS := $(BASE) $(INCS) $(DEFS)
 SRCS := $(SHARED_BE)/ir2.c $(SHARED_BE)/ir2-assemble.c $(SHARED_BE)/la-append.c \
         $(SHARED_BE)/ir2-peephole.c ../shared/perf/src/perf.c \
         $(LATA)/mem.c ../shared/pvir/src/pvir.c ../shared/pvir/src/pvir-plan.c $(LATA)/lata.c \
-        $(LATA)/ftemp-snapshot.c $(LATA)/fpsr.c runtime.c \
+        $(LATA)/ftemp-snapshot.c $(LATA)/fpsr.c $(LATA)/sysreg-lookup.c \
+        runtime.c \
         $(LATA)/optimization/clear-high.c $(LATA)/optimization/insts-pattern.c \
         $(LATA)/optimization/tu.c glib_tree.c \
         $(LATA)/ir1/ir1.c $(LATA)/ir1/sve-decode.c $(LATA)/ir1/sve-pvir.c \
@@ -32,7 +33,8 @@ SRCS := $(SHARED_BE)/ir2.c $(SHARED_BE)/ir2-assemble.c $(SHARED_BE)/la-append.c 
         $(LATA)/translator/sve-lasx-lower.c \
         $(LATA)/translator/tb-insn-map.c \
         $(LATA)/translator/translate-a64.c \
-        $(LATA)/dispatch.c ../src/lata_dispatch.c ../src/tb_cache.c
+        $(LATA)/dispatch.c $(LATA)/sysreg-lookup.c \
+        ../src/lata_dispatch.c ../src/tb_cache.c
 
 .PHONY: all probe clean
 all: $(SRCS)

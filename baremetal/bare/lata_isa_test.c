@@ -8223,6 +8223,46 @@ cun_probe_done:;
     }
 
     /*
+     * MMU sysregs and TLBI through the LATA-local sysreg table, executed as
+     * real guest instructions. SCTLR_EL1 is a plain field (inline MSR store,
+     * inline MRS load); TLBI_VMALLE1 and CNTFRQ_EL0 have helper sentinels
+     * and must decode and route without hitting the "Unknown register"
+     * abort. The counter reads 0 here: the ISA image has no machine layer,
+     * so no virtual counter is modelled - only the decode is asserted.
+     * (SCTLR value keeps bit 0 clear: this image runs without the MMU
+     * machinery, and M must not imply page-walks it cannot serve.)
+     */
+    {
+        static uint32_t mmu_msr[] __attribute__((aligned(16))) = {
+            0xd2820081u, /* movz x1, #0x1004 */
+            0xd5181001u, /* msr sctlr_el1, x1 */
+        };
+        static uint32_t mmu_mrs[] __attribute__((aligned(16))) = {
+            0xd5381002u, /* mrs x2, sctlr_el1 */
+        };
+        static uint32_t mmu_tlbi[] __attribute__((aligned(16))) = {
+            0xd508871fu, /* tlbi vmalle1 */
+        };
+        static uint32_t mmu_cntfrq[] __attribute__((aligned(16))) = {
+            0xd53be003u, /* mrs x3, cntfrq_el0 */
+        };
+        for (size_t i = 0; i < sizeof(env); ++i) ((uint8_t *)&env)[i] = 0;
+        latx_bare_uart_puts("lata-isa: mmu-sysreg msr begin\n");
+        check(sve_run_a64_tb(mmu_msr, 2, 128, 0x0fu, false, "MSR SCTLR"),
+              1, "MSR SCTLR_EL1 decodes and runs");
+        latx_bare_uart_puts("lata-isa: mmu-sysreg mrs begin\n");
+        check(sve_run_a64_tb(mmu_mrs, 1, 128, 0x0fu, false, "MRS SCTLR"),
+              1, "MRS SCTLR_EL1 decodes and runs");
+        check(env.xregs[2], UINT64_C(0x1004), "MRS SCTLR_EL1 round-trips");
+        latx_bare_uart_puts("lata-isa: mmu-sysreg tlbi begin\n");
+        check(sve_run_a64_tb(mmu_tlbi, 1, 128, 0x0fu, false, "TLBI"),
+              1, "TLBI VMALLE1 decodes and runs");
+        latx_bare_uart_puts("lata-isa: mmu-sysreg cntfrq begin\n");
+        check(sve_run_a64_tb(mmu_cntfrq, 1, 128, 0x0fu, false, "CNTFRQ"),
+              1, "MRS CNTFRQ_EL0 decodes and runs");
+    }
+
+    /*
      * Detector self-test plus the real assertion: the LBT path must have emitted
      * some LBT instructions (otherwise this hook is vacuous), and the software
      * path must have emitted none.

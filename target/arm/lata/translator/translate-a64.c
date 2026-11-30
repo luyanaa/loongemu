@@ -2129,6 +2129,116 @@ static const ARMCPRegInfo lata_vbar_reginfo = {
     .fieldoffset = offsetof(CPUARMState, vbar_el1),
 };
 
+/*
+ * Routing sentinels: a non-NULL readfn/writefn sends the access through the
+ * helper_get/set_cp_reg64 helpers instead of the inline field load/store.
+ * The pointers themselves are never called in this build; the machine layer
+ * (src/lata_mmu.c) overrides the weak helpers and dispatches on the register
+ * name: SCTLR/TCR/TTBR/MAIR writes bump the SoftTLB generation, TLBI
+ * encodings invalidate it, and the generic-timer registers read the live
+ * virtual counter. Plain MMU sysreg reads stay inline (fieldoffset).
+ */
+static void lata_sysreg_via_helper(void)
+{
+}
+
+static const ARMCPRegInfo lata_sctlr_reginfo = {
+    .name = "SCTLR_EL1",
+    .type = 0,
+    .fieldoffset = offsetof(CPUARMState, sctlr_el1),
+    .writefn = lata_sysreg_via_helper,
+};
+
+static const ARMCPRegInfo lata_tcr_reginfo = {
+    .name = "TCR_EL1",
+    .type = 0,
+    .fieldoffset = offsetof(CPUARMState, tcr_el1),
+    .writefn = lata_sysreg_via_helper,
+};
+
+static const ARMCPRegInfo lata_ttbr0_reginfo = {
+    .name = "TTBR0_EL1",
+    .type = 0,
+    .fieldoffset = offsetof(CPUARMState, ttbr0_el1),
+    .writefn = lata_sysreg_via_helper,
+};
+
+static const ARMCPRegInfo lata_ttbr1_reginfo = {
+    .name = "TTBR1_EL1",
+    .type = 0,
+    .fieldoffset = offsetof(CPUARMState, ttbr1_el1),
+    .writefn = lata_sysreg_via_helper,
+};
+
+static const ARMCPRegInfo lata_mair_reginfo = {
+    .name = "MAIR_EL1",
+    .type = 0,
+    .fieldoffset = offsetof(CPUARMState, mair_el1),
+    .writefn = lata_sysreg_via_helper,
+};
+
+/* TLBI: write-only encodings (SYS with op0=3, op1=0, crn=8); both the plain
+ * and the IS (inner-shareable broadcast - one shared SoftTLB here) forms.
+ * The name string is what the machine-layer helper dispatches on. */
+#define LATA_TLBI_REGINFO(nm)                                        \
+    static const ARMCPRegInfo lata_tlbi_##nm##_reginfo = {           \
+        .name = #nm,                                                 \
+        .type = 0,                                                   \
+        .readfn = lata_sysreg_via_helper,                            \
+        .writefn = lata_sysreg_via_helper,                           \
+    }
+
+LATA_TLBI_REGINFO(TLBI_VMALLE1);
+LATA_TLBI_REGINFO(TLBI_VAE1);
+LATA_TLBI_REGINFO(TLBI_ASIDE1);
+LATA_TLBI_REGINFO(TLBI_VAAE1);
+LATA_TLBI_REGINFO(TLBI_VMALLE1IS);
+LATA_TLBI_REGINFO(TLBI_VAE1IS);
+LATA_TLBI_REGINFO(TLBI_ASIDE1IS);
+LATA_TLBI_REGINFO(TLBI_VAAE1IS);
+
+/* Generic timer: the counter reads are live, the CTL/TVAL/CVAL accesses
+ * have side effects (TVAL write recomputes CVAL, CTL write re-drives the
+ * PPI line), so both directions go through the helper. */
+static const ARMCPRegInfo lata_cntfrq_reginfo = {
+    .name = "CNTFRQ_EL0",
+    .type = 0,
+    .readfn = lata_sysreg_via_helper,
+};
+
+static const ARMCPRegInfo lata_cntpct_reginfo = {
+    .name = "CNTPCT_EL0",
+    .type = 0,
+    .readfn = lata_sysreg_via_helper,
+};
+
+static const ARMCPRegInfo lata_cntvct_reginfo = {
+    .name = "CNTVCT_EL0",
+    .type = 0,
+    .readfn = lata_sysreg_via_helper,
+};
+
+static const ARMCPRegInfo lata_cntp_tval_reginfo = {
+    .name = "CNTP_TVAL_EL0",
+    .type = 0,
+    .readfn = lata_sysreg_via_helper,
+    .writefn = lata_sysreg_via_helper,
+};
+
+static const ARMCPRegInfo lata_cntp_ctl_reginfo = {
+    .name = "CNTP_CTL_EL0",
+    .type = 0,
+    .readfn = lata_sysreg_via_helper,
+    .writefn = lata_sysreg_via_helper,
+};
+
+static const ARMCPRegInfo lata_cntp_cval_reginfo = {
+    .name = "CNTP_CVAL_EL0",
+    .type = 0,
+    .readfn = lata_sysreg_via_helper,
+    .writefn = lata_sysreg_via_helper,
+};
+
 static const ARMCPRegInfo lata_fpsr_reginfo = {
     .name = "FPSR",
     .type = 0,
@@ -2140,7 +2250,30 @@ static const ARMCPRegInfo *lata_local_sysreg(unsigned op0, unsigned op1,
                                               unsigned crm)
 {
     /* Compare the raw fields: the packed key XORs them together and VBAR_EL1
-     * collides with ELR_EL1 (0x330000 both ways). */
+     * collides with ELR_EL1 (0x330000 both ways).
+     * op0=1 is the SYS class the TLBI encodings fall into (bits 20:19 = 01;
+     * MSR/MRS registers are op0=3). */
+    if (op0 == 1) {
+        if (op1 == 0 && crn == 8 && (crm == 7 || crm == 3)) {
+            switch (op2) {
+            case 0:
+                return (crm == 7) ? &lata_tlbi_TLBI_VMALLE1_reginfo
+                                  : &lata_tlbi_TLBI_VMALLE1IS_reginfo;
+            case 1:
+                return (crm == 7) ? &lata_tlbi_TLBI_VAE1_reginfo
+                                  : &lata_tlbi_TLBI_VAE1IS_reginfo;
+            case 2:
+                return (crm == 7) ? &lata_tlbi_TLBI_ASIDE1_reginfo
+                                  : &lata_tlbi_TLBI_ASIDE1IS_reginfo;
+            case 3:
+                return (crm == 7) ? &lata_tlbi_TLBI_VAAE1_reginfo
+                                  : &lata_tlbi_TLBI_VAAE1IS_reginfo;
+            default:
+                break;
+            }
+        }
+        return NULL;
+    }
     if (op0 != 3) {
         return NULL;
     }
@@ -2163,6 +2296,54 @@ static const ARMCPRegInfo *lata_local_sysreg(unsigned op0, unsigned op1,
     }
     if (op1 == 0 && crn == 5 && crm == 2 && op2 == 0) {
         return &lata_esr_reginfo;
+    }
+    /* EL1 MMU configuration (reads stay inline field loads; writes are
+     * routed through the helper by their writefn sentinel). */
+    if (op1 == 0 && crn == 1 && crm == 0 && op2 == 0) {
+        return &lata_sctlr_reginfo;
+    }
+    if (op1 == 0 && crn == 2 && crm == 0) {
+        switch (op2) {
+        case 0:
+            return &lata_ttbr0_reginfo;
+        case 1:
+            return &lata_ttbr1_reginfo;
+        case 2:
+            return &lata_tcr_reginfo;
+        default:
+            break;
+        }
+    }
+    if (op1 == 0 && crn == 10 && crm == 2 && op2 == 0) {
+        return &lata_mair_reginfo;
+    }
+    /* Generic timer (EL0/EL1 physical timer; the counter is shared). */
+    if (op1 == 3 && crn == 14) {
+        if (crm == 0) {
+            switch (op2) {
+            case 0:
+                return &lata_cntfrq_reginfo;
+            case 1:
+                return &lata_cntpct_reginfo;
+            case 2:
+                return &lata_cntvct_reginfo;
+            default:
+                break;
+            }
+        }
+        if (crm == 2) {
+            switch (op2) {
+            case 0:
+                return &lata_cntp_tval_reginfo;
+            case 1:
+                return &lata_cntp_ctl_reginfo;
+            case 2:
+                return &lata_cntp_cval_reginfo;
+            default:
+                break;
+            }
+        }
+        return NULL;
     }
     return NULL;
 }

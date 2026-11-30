@@ -19,6 +19,8 @@
 #include "loongemu/lata-machine.h"
 #include "loongemu/arm64_paging.h"
 #include "loongemu/lata_gic.h"
+
+#include "cpregs.h"
 /* The bound translate context (fetch-side cpu_state) and the guest-mem
  * status/ops vocabulary; explicit path so -I dirs cannot shadow them. */
 #include "../target/arm/lata/include/lata.h"
@@ -504,7 +506,93 @@ uint32_t lata_guest_ldl(uint64_t addr)
 }
 #endif /* LATA_MACHINE_NO_FETCH_HOOK */
 
-/* ---- The sysreg / TLBI API --------------------------------------------- */
+/* ---- MRS/MSR side effects: the machine's sysreg hooks -------------------
+ *
+ * The core (target/arm/lata/sysreg-lookup.c) implements the strong
+ * helper_lookup_cp_reg / helper_get_cp_reg64 / helper_set_cp_reg64 behind
+ * the emitted MSR/MRS helper calls and delegates the registers that are not
+ * plain fields to the two hooks below, which the machine overrides here:
+ *
+ *   SCTLR/TCR/TTBR/MAIR write -> field write (core) + SoftTLB invalidation
+ *   TLBI VMALLE1/VAE1/ASIDE1 (+IS) -> lata_machine_tlbi
+ *   CNTPCT/CNTVCT/CNTFRQ read  -> the live virtual counter
+ *   CNTP_CTL/TVAL/CVAL access  -> the per-CPU timer (side effects kept)
+ */
+
+uint64_t lata_sysreg_read_hook(CPUARMState *env, const char *name)
+{
+    LataMachine *m = g_mmu_machine;
+    LataTimer *t;
+
+    if (m == NULL || name == NULL || env->hartid >= m->ncpu) {
+        return 0;
+    }
+    t = &m->cpu[env->hartid].timer;
+    if (strcmp(name, "CNTPCT_EL0") == 0 || strcmp(name, "CNTVCT_EL0") == 0) {
+        return lata_timer_read_cntpct(t);
+    }
+    if (strcmp(name, "CNTFRQ_EL0") == 0) {
+        return lata_timer_read_cntfrq(t);
+    }
+    if (strcmp(name, "CNTP_TVAL_EL0") == 0) {
+        return lata_timer_read_tval(t);
+    }
+    if (strcmp(name, "CNTP_CTL_EL0") == 0) {
+        return lata_timer_read_ctl(t);
+    }
+    if (strcmp(name, "CNTP_CVAL_EL0") == 0) {
+        return lata_timer_read_cval(t);
+    }
+    if (strncmp(name, "TLBI_", 5) == 0) {
+        return 0; /* write-only encodings read as zero here */
+    }
+    return 0;
+}
+
+void lata_sysreg_write_hook(CPUARMState *env, const char *name, uint64_t value)
+{
+    LataMachine *m = g_mmu_machine;
+
+    if (m == NULL || name == NULL || env->hartid >= m->ncpu) {
+        return;
+    }
+    if (strcmp(name, "SCTLR_EL1") == 0 || strcmp(name, "TCR_EL1") == 0 ||
+        strcmp(name, "TTBR0_EL1") == 0 || strcmp(name, "TTBR1_EL1") == 0 ||
+        strcmp(name, "MAIR_EL1") == 0) {
+        /* The core has already written the field; translation inputs
+         * changed, so drop this CPU's SoftTLB. */
+        g_softtlb_generation[env->hartid]++;
+        return;
+    }
+    if (strcmp(name, "TLBI_VMALLE1") == 0 ||
+        strcmp(name, "TLBI_VMALLE1IS") == 0) {
+        lata_machine_tlbi(m, env->hartid, LATA_TLBI_VMALLE1, 0);
+        return;
+    }
+    if (strcmp(name, "TLBI_VAE1") == 0 || strcmp(name, "TLBI_VAE1IS") == 0 ||
+        strcmp(name, "TLBI_VAAE1") == 0 || strcmp(name, "TLBI_VAAE1IS") == 0) {
+        lata_machine_tlbi(m, env->hartid, LATA_TLBI_VAE1, value);
+        return;
+    }
+    if (strcmp(name, "TLBI_ASIDE1") == 0 ||
+        strcmp(name, "TLBI_ASIDE1IS") == 0) {
+        lata_machine_tlbi(m, env->hartid, LATA_TLBI_ASIDE1, value);
+        return;
+    }
+    {
+        LataTimer *t = &m->cpu[env->hartid].timer;
+
+        if (strcmp(name, "CNTP_CVAL_EL0") == 0) {
+            lata_timer_write_cval(t, value);
+        } else if (strcmp(name, "CNTP_TVAL_EL0") == 0) {
+            lata_timer_write_tval(t, (uint32_t)value);
+        } else if (strcmp(name, "CNTP_CTL_EL0") == 0) {
+            lata_timer_write_ctl(t, (uint32_t)value);
+        }
+    }
+}
+
+/* ---- The sysreg / TLBI API --------------------------------------------- *//* ---- The sysreg / TLBI API --------------------------------------------- */
 
 void lata_machine_sysreg_write(LataMachine *m, uint32_t cpu, LataSysReg reg,
                                uint64_t value)

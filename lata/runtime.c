@@ -70,39 +70,6 @@ lata_cp_reg_lookup(uint32_t key)
     return get_arm_cp_reginfo(NULL, key);
 }
 
-LATA_WEAK uint64_t helper_get_cp_reg64(CPUARMState *env,
-                                       const ARMCPRegInfo *ri)
-{
-    if (env == NULL || ri == NULL) {
-        return 0;
-    }
-    if (ri->type & ARM_CP_NOP) {
-        return 0;
-    }
-    if (ri->type & ARM_CP_CONST) {
-        return ri->resetvalue;
-    }
-    if (ri->fieldoffset <= 0) {
-        return 0;              /* not a plain field; see above */
-    }
-    return *(const uint64_t *)((const uint8_t *)env + ri->fieldoffset);
-}
-
-LATA_WEAK void helper_set_cp_reg64(CPUARMState *env,
-                                   const ARMCPRegInfo *ri, uint64_t value)
-{
-    if (env == NULL || ri == NULL) {
-        return;
-    }
-    if (ri->type & (ARM_CP_NOP | ARM_CP_CONST)) {
-        return;                /* read-only in hardware */
-    }
-    if (ri->fieldoffset <= 0) {
-        return;
-    }
-    *(uint64_t *)((uint8_t *)env + ri->fieldoffset) = value;
-}
-
 LATA_WEAK void lata_ir2_debug(unsigned int opcode, unsigned int word)
 {
     (void)opcode;
@@ -123,7 +90,7 @@ LATA_WEAK void helper_exception_with_syndrome(CPUARMState *env,
         env->sve_ctrl.last_exception_syndrome = syndrome;
     }
 }
-LATA_HELPER_STUB(helper_lookup_cp_reg)
+/* helper_lookup_cp_reg: strong in sysreg-lookup.c */
 LATA_HELPER_STUB(helper_simd_tblx)
 LATA_HELPER_STUB(helper_neon_addl_saturate_s32)
 LATA_HELPER_STUB(helper_neon_addl_saturate_s64)
