@@ -196,6 +196,8 @@ typedef struct LataMachineCpu {
     uint64_t tbs;         /* blocks dispatched (diagnostics) */
     uint64_t last_code;   /* last emitted host word count */
     uint64_t wake_events;
+    uint64_t irq_taken;   /* IRQ exceptions delivered at the block boundary */
+    uint8_t wfi;          /* set by helper_lata_wfi, cleared by a wake */
     /* Per-CPU EL1 physical timer (PPI 30 is banked per CPU). */
     LataTimer timer;
 } LataMachineCpu;
@@ -281,6 +283,16 @@ int lata_machine_run_hart(LataMachine *m, uint32_t cpu_index, uint32_t max_tbs);
 /* `ticks` advances the shared system counter (one tick at CNTFRQ,
  * not nanoseconds: the bare-metal driver converts first). */
 void lata_machine_tick(LataMachine *m, uint64_t ticks);
+/*
+ * Deliver a pending GIC interrupt to `cpu_index`'s EL1 IRQ vector, at a
+ * block boundary. A request that signals on this CPU (distributor enable,
+ * routing, PMR and the running pre-emption level all apply - the same
+ * arbitration the acknowledge uses) and an unmasked PSTATE.I enter
+ * VBAR_EL1 + 0x280 with ESR 0 (the async-exception encoding); PSTATE.I
+ * masked leaves the request pending and returns 0. Returns 1 when the
+ * exception was taken. dispatch_once calls this before every block.
+ */
+int lata_machine_deliver_pending_irq(LataMachine *m, uint32_t cpu_index);
 /* Makes progress possible on a parked CPU. */
 void lata_machine_wake_hart(LataMachine *m, uint32_t cpu_index);
 uint64_t lata_machine_wake_events(const LataMachine *m);

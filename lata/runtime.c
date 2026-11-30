@@ -81,6 +81,7 @@ LATA_WEAK bool lata_isa_optional_features;
 
 #define LATA_HELPER_STUB(name) LATA_WEAK void name(void) { }
 LATA_HELPER_STUB(helper_access_check_cp_reg)
+LATA_WEAK void helper_lata_wfi(CPUARMState *env) { (void)env; }
 LATA_WEAK void helper_exception_with_syndrome(CPUARMState *env,
                                               uint32_t excp,
                                               uint32_t syndrome)

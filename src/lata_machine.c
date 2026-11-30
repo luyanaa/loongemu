@@ -978,6 +978,30 @@ int lata_machine_boot(LataMachine *m)
     return 1;
 }
 
+int lata_machine_deliver_pending_irq(LataMachine *m, uint32_t cpu_index)
+{
+    LataMachineCpu *hart;
+
+    if (m == NULL || cpu_index >= m->ncpu) {
+        return 0;
+    }
+    hart = &m->cpu[cpu_index];
+    if (!hart->online ||
+        !lata_gic_has_pending(&m->sys.gic, cpu_index)) {
+        return 0;
+    }
+    if ((((uint32_t)hart->env.pstate) >> 7) & 1u) {
+        return 0; /* PSTATE.I masked: the request stays pending */
+    }
+    /* IRQ to EL1: the async-exception syndrome is zero (EC 0b000000, IL 0),
+     * the vector is VBAR_EL1 + 0x200 + 1*0x80 (current EL, SPx), and ELR is
+     * the next unexecuted instruction - a block boundary is a legal
+     * exception point. */
+    lata_take_exception(&hart->env, 1u, 0u, hart->env.pc, 0u);
+    hart->irq_taken++;
+    return 1;
+}
+
 /* One dispatch of one CPU: the block boundary where an exit request is
  * honoured. Returns 1 when a block ran, 2 when the CPU yielded, 3 on STOP. */
 static int dispatch_once(LataMachine *m, uint32_t cpu_index)
@@ -997,6 +1021,18 @@ static int dispatch_once(LataMachine *m, uint32_t cpu_index)
         }
         return 2;
     }
+    /* Architectural WFI: the hart waits here until a request signals on its
+     * interface. Wake and take are separate - a pending interrupt wakes the
+     * hart even when PSTATE.I masks it; the delivery check below then
+     * decides whether the exception is taken or execution resumes. */
+    if (hart->wfi) {
+        if (!lata_gic_has_pending(&m->sys.gic, cpu_index)) {
+            return 2; /* still waiting: nothing runnable on this hart */
+        }
+        hart->wfi = 0;
+    }
+    /* The block boundary is where an IRQ becomes architecturally visible. */
+    (void)lata_machine_deliver_pending_irq(m, cpu_index);
     m->dispatch_count++;
     hart->tbs++;
     hart->last_code = 1; /* scripted blocks: the real one comes from the TB */

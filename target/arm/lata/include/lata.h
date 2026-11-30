@@ -340,6 +340,13 @@ struct CPUARMState;
 unsigned lata_take_exception(struct CPUARMState *env, unsigned vector_index,
                              uint32_t esr, uint64_t elr, uint64_t far);
 
+/*
+ * WFI: called from the emitted WFI translation. Marks the hart waiting in
+ * the machine layer (src/lata_mmu.c strong form); the weak runtime stub is
+ * a no-op without a machine.
+ */
+void helper_lata_wfi(struct CPUARMState *env);
+
 IR2_OPND alloc_gpr_src(int i);
 IR2_OPND alloc_gpr_src_sp(int i);
 IR2_OPND alloc_gpr_dst(int i);

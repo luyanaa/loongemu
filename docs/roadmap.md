@@ -205,9 +205,19 @@ Next round (one list, smallest bootable slice first):
    review's item-7 incoherence (machines silently ran with the optional
    gates off) is closed by construction. Asserted by `scenario_cpu_profile`
    in test-lata-machine (67/0).
-2. **IRQ + WFI in the dispatch loop** - GIC pending (+enabled, +!DAIF.I) raises
-   the EL1 IRQ vector at the block boundary; WFI parks until the timer PPI or
-   an SGI. The timer already computes `irq_asserted` - wire it through.
+2. **IRQ + WFI in the dispatch loop** - DONE: `lata_machine_deliver_pending_irq`
+   (lata-machine.h API) runs at every block boundary in `dispatch_once`; the
+   GIC signal predicate is the same arbitration the acknowledge uses
+   (`lata_gic_has_pending`), PSTATE.I masked leaves the request pending, and
+   an unmasked request enters VBAR_EL1 + 0x280 with the async-exception
+   syndrome 0, SPSR/ELR saved. WFI is real: `trans_WFI` emits
+   `helper_lata_wfi(env)` (pc_next stored first, so ELR lands after the WFI);
+   the strong form in lata_mmu.c marks the hart waiting, `dispatch_once`
+   wakes it on a pending request (wake and take are separate - a masked
+   request still ends the wait) and delivers the exception. A machine whose
+   harts all wait returns "nothing runnable" instead of spinning; the
+   embedder ticks the timer to create wake sources. Asserted by
+   `scenario_irq` + `scenario_wfi` (test-lata-machine 91/0).
 3. **Kernel boot API** - `lata_machine_load_initrd()`, DTB `/chosen/initrd-start/end`,
    bootargs passed by the embedder instead of hardcoded; then aim the harness at
    `vmlinuz-virt` + `initramfs-virt` (Alpine netboot artifacts, 35 MB) and chase

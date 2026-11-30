@@ -802,7 +802,21 @@ uint64_t lata_machine_smc_epoch(void)
  *   TLBI VMALLE1/VAE1/ASIDE1 (+IS) -> lata_machine_tlbi
  *   CNTPCT/CNTVCT/CNTFRQ read  -> the live virtual counter
  *   CNTP_CTL/TVAL/CVAL access  -> the per-CPU timer (side effects kept)
+ *
+ * WFI is the other machine-visible side effect: helper_lata_wfi marks the
+ * hart as waiting; dispatch_once wakes it when a request signals on its
+ * GIC interface and delivers the IRQ at the block boundary.
  */
+
+void helper_lata_wfi(CPUARMState *env)
+{
+    LataMachine *m = g_mmu_machine;
+
+    if (m == NULL || env == NULL || env->hartid >= m->ncpu) {
+        return;
+    }
+    m->cpu[env->hartid].wfi = 1;
+}
 
 uint64_t lata_sysreg_read_hook(CPUARMState *env, const char *name)
 {

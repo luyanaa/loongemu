@@ -40,6 +40,9 @@ static volatile int hart0_ipi_sent;
 static volatile int hart1_woke;
 static volatile int hart1_park;
 static volatile uint32_t exit_value;
+/* IRQ/WFI scenarios: env->pc carries the exception vector - the scripted
+ * block must not stomp it. */
+static volatile int scripted_pc_frozen;
 
 /* AArch64 firmware words the harts "run" (valid encodings; the scripted
  * enter_tb never executes them). */
@@ -75,7 +78,9 @@ static void scripted_enter_tb(void *envp, void *code)
             hart0_ipi_sent = 1;
             lata_hart_set_command(&machine.cpu[0].park, LATA_HART_PARKED);
         }
-        env->pc = LATA_MACHINE_FIRMWARE_BASE;
+        if (!scripted_pc_frozen) {
+            env->pc = LATA_MACHINE_FIRMWARE_BASE;
+        }
         return;
     }
     /* hart 1: the wake arrived; ack, complete, exit. */
@@ -123,6 +128,13 @@ static void reset_scenario(void)
     hart0_ipi_sent = 0;
     hart1_woke = 0;
     hart1_park = 0;
+    scripted_pc_frozen = 0;
+    /* The GIC keeps latched pending bits across scenarios (a dropped line
+     * never clears pending), and each scenario must start from an empty
+     * distributor: re-init and replay the setup-time bring-up writes. */
+    lata_gic_init(&machine.sys.gic, LATA_GIC_MAX_IRQ, machine.ncpu);
+    lata_machine_mmio_write(&machine, 0, GICD(&machine) + 0x000u, 4, 1);
+    lata_machine_mmio_write(&machine, 1, GICD(&machine) + 0x100u, 4, 1);
     /* Both CPUs back to a defined scheduler state: hart 0 RUN, hart 1 parked
      * in the SBSA holding pen until the IPI releases it. */
     lata_hart_set_command(&machine.cpu[0].park, LATA_HART_RUN);
@@ -134,6 +146,8 @@ static void reset_scenario(void)
         lata_timer_init(&machine.cpu[i].timer, &machine.sys.gic, i, 30u,
                         LATA_MACHINE_TIMEBASE);
         machine.cpu[i].wake_events = 0;
+        machine.cpu[i].wfi = 0;
+        machine.cpu[i].irq_taken = 0;
     }
 }
 
@@ -273,6 +287,123 @@ static void scenario_timer(void)
            LATA_TIMER_CTL_ISTATUS) != 0,
           "timer: ISTATUS set on the due CPU");
     CHECK(machine.cpu[1].wake_events == 1, "timer: the wake landed on CPU 1");
+}
+
+/* --- IRQ delivery and WFI wake at the block boundary ------------------- */
+
+static void scenario_irq(void)
+{
+    const uint64_t vbar = LATA_MACHINE_FIRMWARE_BASE + 0x1000u;
+
+    reset_scenario();
+    /* Guest bring-up: the vector base, PSTATE.I clear (bit 7 of 0x3c5's
+     * DAIF field), PPI 30 enabled in hart 0's bank, and the timer armed
+     * (TVAL 100, then CTL.Enable - the condition needs both). */
+    machine.cpu[0].env.vbar_el1 = vbar;
+    machine.cpu[0].env.pstate = 0x345u; /* EL1h, DAIF.I clear */
+    machine.cpu[0].env.pc = LATA_MACHINE_FIRMWARE_BASE + 0x20u;
+    lata_machine_mmio_write(&machine, 0, GICD(&machine) + 0x100u, 4,
+                            1u << 30);
+    lata_machine_mmio_write(&machine, 0,
+                            LATA_MACHINE_CNTP_CTL0 + 0x100u + 0x08u, 4, 100);
+    lata_machine_mmio_write(&machine, 0, LATA_MACHINE_CNTP_CTL0 + 0x100u, 4,
+                            LATA_TIMER_CTL_ENABLE);
+
+    /* Nothing due yet: delivery is a no-op and the PC stays. */
+    CHECK(lata_machine_deliver_pending_irq(&machine, 0) == 0,
+          "irq: nothing pending, nothing delivered");
+    CHECK(machine.cpu[0].env.pc == LATA_MACHINE_FIRMWARE_BASE + 0x20u,
+          "irq: the PC is untouched without a request");
+
+    /* The comparator comes due: PPI 30 asserts in hart 0's bank. PSTATE.I
+     * masked here - the request waits, it does not enter. */
+    machine.cpu[0].env.pstate = 0x3c5u; /* DAIF all masked */
+    lata_machine_tick(&machine, 1000);
+    CHECK(lata_gic_has_pending(&machine.sys.gic, 0),
+          "irq: the timer PPI is pending in hart 0's bank");
+    CHECK(lata_machine_deliver_pending_irq(&machine, 0) == 0,
+          "irq: PSTATE.I masks the delivery");
+    CHECK(machine.cpu[0].env.pc == LATA_MACHINE_FIRMWARE_BASE + 0x20u,
+          "irq: masked delivery leaves the PC alone");
+
+    /* Unmask: the request enters the EL1 IRQ vector. */
+    machine.cpu[0].env.pstate = 0x345u;
+    CHECK(lata_machine_deliver_pending_irq(&machine, 0) == 1,
+          "irq: the pending request is delivered");
+    CHECK(machine.cpu[0].env.pc == vbar + 0x280u,
+          "irq: the vector is VBAR_EL1 + 0x280 (current EL SPx, IRQ)");
+    CHECK(machine.cpu[0].env.spsr_el1 == 0x345u, "irq: SPSR saved");
+    CHECK(machine.cpu[0].env.elr_el1 == LATA_MACHINE_FIRMWARE_BASE + 0x20u,
+          "irq: ELR is the interrupted PC");
+    CHECK(machine.cpu[0].env.esr_el1 == 0,
+          "irq: the async-exception syndrome is zero");
+    CHECK((machine.cpu[0].env.pstate & 0x3c0u) == 0x3c0u,
+          "irq: the vector starts with DAIF masked");
+    CHECK(machine.cpu[0].irq_taken == 1, "irq: the delivery is counted");
+
+    /* The dispatch path delivers before running a block, without the direct
+     * call: re-arm, unmask, and let run() take the exception on the way in.
+     * The scripted block keeps its hands off the PC here. */
+    reset_scenario();
+    scripted_pc_frozen = 1;
+    machine.cpu[0].env.vbar_el1 = vbar;
+    machine.cpu[0].env.pstate = 0x345u;
+    machine.cpu[0].env.pc = LATA_MACHINE_FIRMWARE_BASE + 0x20u;
+    lata_machine_mmio_write(&machine, 0, GICD(&machine) + 0x100u, 4,
+                            1u << 30);
+    lata_machine_mmio_write(&machine, 0,
+                            LATA_MACHINE_CNTP_CTL0 + 0x100u + 0x08u, 4, 100);
+    lata_machine_mmio_write(&machine, 0, LATA_MACHINE_CNTP_CTL0 + 0x100u, 4,
+                            LATA_TIMER_CTL_ENABLE);
+    lata_machine_tick(&machine, 1000);
+    (void)lata_machine_run(&machine, 8);
+    CHECK(machine.cpu[0].env.pc == vbar + 0x280u,
+          "irq: dispatch-path delivery entered the vector");
+    CHECK(machine.cpu[0].irq_taken == 1,
+          "irq: dispatch-path delivery is counted");
+}
+
+static void scenario_wfi(void)
+{
+    uint64_t tbs_before;
+    int rc;
+
+    reset_scenario();
+    scripted_pc_frozen = 1;
+    /* Hart 0 executes WFI (helper_lata_wfi sets the flag) with nothing
+     * pending: the machine must idle it, not spin. Hart 1 stays parked in
+     * the holding pen. */
+    machine.cpu[0].env.pstate = 0x345u; /* EL1h, DAIF.I clear */
+    machine.cpu[0].env.vbar_el1 = LATA_MACHINE_FIRMWARE_BASE + 0x1000u;
+    machine.cpu[0].wfi = 1;
+    tbs_before = machine.cpu[0].tbs;
+    rc = lata_machine_run(&machine, 8);
+    CHECK(rc == 2, "wfi: a machine whose only online hart waits returns");
+    CHECK(machine.cpu[0].tbs == tbs_before,
+          "wfi: no block is dispatched while waiting");
+    CHECK(machine.cpu[0].wfi == 1,
+          "wfi: still waiting without a wake source");
+
+    /* The timer PPI is a wake source: enable PPI 30, arm, and tick. */
+    lata_machine_mmio_write(&machine, 0, GICD(&machine) + 0x100u, 4,
+                            1u << 30);
+    lata_machine_mmio_write(&machine, 0,
+                            LATA_MACHINE_CNTP_CTL0 + 0x100u + 0x08u, 4, 100);
+    lata_machine_mmio_write(&machine, 0, LATA_MACHINE_CNTP_CTL0 + 0x100u, 4,
+                            LATA_TIMER_CTL_ENABLE);
+    lata_machine_tick(&machine, 1000);
+    CHECK(lata_gic_has_pending(&machine.sys.gic, 0),
+          "wfi: the wake source is pending");
+    rc = lata_machine_run(&machine, 8);
+    CHECK(machine.cpu[0].wfi == 0, "wfi: the pending request woke the hart");
+    CHECK(machine.cpu[0].tbs > tbs_before,
+          "wfi: the hart dispatches again after waking");
+    CHECK(machine.cpu[0].env.pc ==
+              LATA_MACHINE_FIRMWARE_BASE + 0x1000u + 0x280u,
+          "wfi: the wake delivered the IRQ into the EL1 vector");
+    CHECK(machine.cpu[0].irq_taken == 1,
+          "wfi: the wake's exception is counted");
+    (void)rc;
 }
 
 /* --- DTB and the SBSA boot protocol ------------------------------------ */
@@ -441,6 +572,8 @@ int main(void)
     scenario_cooperative();
     scenario_threaded();
     scenario_timer();
+    scenario_irq();
+    scenario_wfi();
     printf("checks %d failures %d\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

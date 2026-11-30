@@ -1757,6 +1757,23 @@ static bool trans_YIELD(DisasContext *s)
 
 static bool trans_WFI(DisasContext *s)
 {
+    IR2_OPND temp = ra_alloc_itemp();
+
+    /* helper_lata_wfi(env): the machine parks this hart at the block
+     * boundary and wakes it on a pending interrupt. Without a machine the
+     * weak stub makes WFI the TB-ending no-op it has always been here.
+     * env->pc carries pc_next, so the boundary's ELR lands after the WFI. */
+    li_d(temp, s->base->pc_next);
+    la_st_d(temp, env_ir2_opnd, env_offset_pc());
+    lata_gen_call_helper_prologue(tcg_ctx);
+
+    la_mov64(a0_ir2_opnd, env_ir2_opnd);
+    li_d(temp, (uint64_t)helper_lata_wfi);
+    la_jirl(ra_ir2_opnd, temp, 0);
+
+    lata_gen_call_helper_epilogue(tcg_ctx);
+    free_alloc_gpr(temp);
+
     s->base->is_jmp = DISAS_WFI;
     return true;
 }
