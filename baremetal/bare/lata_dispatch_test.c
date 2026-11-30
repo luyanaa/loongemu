@@ -124,14 +124,17 @@ static CPUState cpu;
  * llvm-objdump (see the comment beside each word):
  *
  *     ldr  x0, =halt                    ; via adrp+add below
- *     add  x11, x11, #1                 ; inner counter
+ * inner:
+ *     mov  x11, #0                      ; reset the inner counter
+ * loop:
+ *     add  x11, x11, #1
  *     cmp  x11, #8
- *     b.lt inner                        ; back to add
- *     add  x12, x12, x11                ; accumulate
+ *     add  x12, x12, x11                ; accumulate every inner iteration
+ *     b.lt loop                         ; back to add
  *     sub  x13, x13, #1                 ; outer counter
  *     cbz  x13, done
  *     b    inner
- * done:
+ * done:                                 ; 0x28
  *     mov  x9, #1
  *     str  x9, [x0]
  *     b    .
@@ -139,16 +142,17 @@ static CPUState cpu;
 static const uint32_t guest_words[] = {
     0x90000000u, /* 00: adrp x0, <page of halt_word>   (patched at runtime) */
     0x91000000u, /* 04: add  x0, x0, #0                (patched at runtime)   */
-    0x9100056bu, /* 08: add  x11, x11, #1  <- inner                          */
-    0xf100217fu, /* 0c: cmp  x11, #8                                         */
-    0x54ffffcb, /* 10: b.lt 0x08                                            */
+    0xd280000bu, /* 08: mov  x11, #0  <- inner (each pass restarts at 1)      */
+    0x9100056bu, /* 0c: add  x11, x11, #1  <- loop                            */
+    0xf100217fu, /* 10: cmp  x11, #8                                         */
     0x8b0b018cu, /* 14: add  x12, x12, x11                                   */
-    0xd10005adu, /* 18: sub  x13, x13, #1                                    */
-    0xb400006du, /* 1c: cbz  x13, 0x30                                       */
-    0x17ffffdau, /* 20: b    0x08                                            */
-    0xd2800029u, /* 24: mov  x9, #1                                          */
-    0xf9000009u, /* 28: str  x9, [x0]                                        */
-    0x14000000u, /* 2c: b    .                                                */
+    0x54ffffabu, /* 18: b.lt 0x0c  (imm19 = -3, cond lt; llvm-mc verified)    */
+    0xd10005adu, /* 1c: sub  x13, x13, #1                                    */
+    0xb400004du, /* 20: cbz  x13, 0x28  (imm19 = 2; done = the mov)          */
+    0x17fffff9u, /* 24: b    0x08       (imm26 = -7)                         */
+    0xd2800029u, /* 28: mov  x9, #1                                          */
+    0xf9000009u, /* 2c: str  x9, [x0]                                        */
+    0x14000000u, /* 30: b    .                                               */
 };
 
 static void patch_adrp_add(uint32_t *words, int at, uint64_t target)
@@ -229,20 +233,20 @@ static int record_translate(void *opaque, uint64_t pc, void *code_addr,
         }
         latx_bare_uart_puts("\n");
         latx_bare_uart_puts("lata-dispatch: exitb=");
-        puthex(w[n - 1]);
+        puthex(n > 0 ? w[n - 1] : 0);
         latx_bare_uart_puts(" tb=");
         puthex((uint64_t)(uintptr_t)code_addr);
         latx_bare_uart_puts(" n2bt0=");
         puthex(context_switch_native_to_bt_ret_0);
         latx_bare_uart_puts("\n");
         {
-            uint32_t branch_pc_off = (n - 1) * 4;
+            /* LoongArch B: imm26 = insn[25:0], target = pc + (imm26 << 2). */
+            uint32_t branch_pc_off = n > 0 ? (n - 1) * 4 : 0;
             int64_t want = (int64_t)(context_switch_native_to_bt_ret_0 -
                                      ((uint64_t)(uintptr_t)code_addr +
                                       branch_pc_off)) >> 2;
-            uint32_t encoded = ((w[n - 1] >> 10) & 0xffffu) |
-                               ((w[n - 1] & 0x3ffu) << 16);
-            int32_t got = (int32_t)(encoded << 6) >> 6;
+            uint32_t imm26 = n > 0 ? (w[n - 1] & 0x3ffffffu) : 0;
+            int32_t got = (int32_t)(imm26 << 6) >> 6;
             latx_bare_uart_puts("lata-dispatch: branch_pc_off=");
             puthex(branch_pc_off);
             latx_bare_uart_puts(" want=");
@@ -302,7 +306,11 @@ void kmain(void);
 __asm__(".text\n.globl _start\n_start:\n"
         "  pcalau12i $sp, %pc_hi20(kstack)\n"
         "  addi.d $sp, $sp, %pc_lo12(kstack)\n"
-        "  lu12i.w $t0, 64\n  add.d $sp, $sp, $t0\n"
+        /* kstack is 64 KiB; 64 here would park sp 192 KiB above it, on top
+         * of the arena - frames and allocator metadata then overwrite each
+         * other and the first deep call returns through ra = 0. The ISA
+         * image runs the same translate path on 64 KiB. */
+        "  lu12i.w $t0, 16\n  add.d $sp, $sp, $t0\n"
         "  bl kmain\n1: b 1b\n");
 
 static char kstack[65536] __attribute__((aligned(16), used));
@@ -502,7 +510,10 @@ void kmain(void)
         }
     }
 
-    /* The first TB's final B must land on the return trampoline. */
+    /* The first TB's final B must land on the return trampoline. gen_goto_tb
+     * exits to context_switch_native_to_bt (= ret_0 + 4); the ret_0 slot is
+     * for exits that report no TB id. LoongArch B's imm26 is split:
+     * offs[15:0] = insn[25:10], offs[25:16] = insn[9:0]. */
     if (emitted_n != 0) {
         uint32_t branch = (uint32_t)emitted[0].last_word;
         uint32_t offset = ((branch >> 10) & 0xffffu) |
@@ -517,7 +528,7 @@ void kmain(void)
                              (int64_t)(int32_t)offset * 4);
         check(branch & 0xfc000000u, 0x50000000u,
               "first TB exits with a direct B");
-        check(target, context_switch_native_to_bt_ret_0,
+        check(target, context_switch_native_to_bt,
               "first TB branch reaches the return trampoline");
     } else {
         check(emitted_n, 1, "first TB emitted");
