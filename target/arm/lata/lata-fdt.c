@@ -58,6 +58,11 @@ void lata_fdt_begin(LataFdt *fdt, uint8_t *buf, uint32_t cap)
      * struct block grows from just after the header and the two must not
      * meet (reserve() checks the struct side, string_offset the strings). */
     fdt->strings_off = cap >= 512u ? cap - 512u : 0u;
+    /* Build the struct block past the header and the worst-case memrsvmap
+     * (LATA_FDT_MAX_MEMRESERVE entries + terminator); finish() moves it down
+     * to the actual memrsvmap end. Building it at 0 would put it under the
+     * header, and the "move only if != 0" check would then skip the move. */
+    fdt->struct_off = 40u + (LATA_FDT_MAX_MEMRESERVE + 1u) * 16u;
 }
 
 /* ---- /memreserve/: entries the guest must not place the kernel over ---- */
@@ -75,24 +80,30 @@ int lata_fdt_add_memreserve(LataFdt *fdt, uint64_t addr, uint64_t size)
 
 bool lata_fdt_finish(LataFdt *fdt, uint32_t *size)
 {
-    /* The header: magic, totalsize, off_struct, off_strings, off_memrsvmap,
-     * version, last_comp_version, boot_cpuid, size_strings. The memreserve
-     * list sits right after the header; the struct block follows it. */
+    /* The memreserve list sits right after the header; the struct block
+     * follows it and the strings block follows the struct. All header fields
+     * are written last, from the final geometry. */
     uint32_t rsvmap_len = (fdt->memreserve_count + 1u) * 16u;
     uint32_t struct_off = 40u + rsvmap_len;
 
     if (fdt->failed || fdt->buf == NULL) {
         return false;
     }
-    put_be32(fdt->buf + 0, LATA_FDT_MAGIC);
-    put_be32(fdt->buf + 4, struct_off + fdt->struct_len + fdt->strings_len);
-    put_be32(fdt->buf + 8, struct_off); /* struct block */
-    put_be32(fdt->buf + 12, 40u);       /* memrsvmap right after the header */
-    put_be32(fdt->buf + 16, LATA_FDT_VERSION);
-    put_be32(fdt->buf + 20, LATA_FDT_LAST_COMP_VERSION);
-    put_be32(fdt->buf + 24, fdt->boot_cpu);
-    put_be32(fdt->buf + 28, fdt->strings_len);
-    put_be32(fdt->buf + 32, rsvmap_len);
+    /* Move the struct block from its build position down to just after the
+     * actual memrsvmap. */
+    if (fdt->struct_off != struct_off) {
+        memmove(fdt->buf + struct_off, fdt->buf + fdt->struct_off,
+                fdt->struct_len);
+        fdt->struct_off = struct_off;
+    }
+    /* FDT_END token after the last END_NODE (appends at struct_off+len). */
+    append_cell(fdt, LATA_FDT_END);
+    if (struct_off + fdt->struct_len + fdt->strings_len > fdt->cap) {
+        fdt->failed = true;
+        return false;
+    }
+    memcpy(fdt->buf + struct_off + fdt->struct_len,
+           fdt->buf + fdt->strings_off, fdt->strings_len);
     /* memreserve entries, then the (0,0) terminator. */
     for (uint32_t i = 0; i < fdt->memreserve_count; i++) {
         put_be32(fdt->buf + 40u + 16u * i,
@@ -104,25 +115,22 @@ bool lata_fdt_finish(LataFdt *fdt, uint32_t *size)
         put_be32(fdt->buf + 40u + 16u * i + 12,
                  (uint32_t)fdt->memreserve[i].size);
     }
-    /* Terminator: addr = 0, size = 0. */
     put_be32(fdt->buf + 40u + 16u * fdt->memreserve_count, 0);
     put_be32(fdt->buf + 40u + 16u * fdt->memreserve_count + 4, 0);
     put_be32(fdt->buf + 40u + 16u * fdt->memreserve_count + 8, 0);
     put_be32(fdt->buf + 40u + 16u * fdt->memreserve_count + 12, 0);
-    /* struct block after the memrsvmap. */
-    if (fdt->struct_off != 0) {
-        memmove(fdt->buf + struct_off, fdt->buf + fdt->struct_off,
-                fdt->struct_len);
-    }
-    if (struct_off + fdt->struct_len + fdt->strings_len > fdt->cap) {
-        fdt->failed = true;
-        return false;
-    }
-    memcpy(fdt->buf + struct_off + fdt->struct_len,
-           fdt->buf + fdt->strings_off, fdt->strings_len);
+    /* Header: magic, totalsize, off_struct, off_strings, off_memrsvmap,
+     * version, last_comp_version, boot_cpuid, size_strings, size_struct. */
+    put_be32(fdt->buf + 0, LATA_FDT_MAGIC);
     put_be32(fdt->buf + 4, struct_off + fdt->struct_len + fdt->strings_len);
-    /* FDT_END token after the last END_NODE. */
-    append_cell(fdt, LATA_FDT_END);
+    put_be32(fdt->buf + 8, struct_off);
+    put_be32(fdt->buf + 12, struct_off + fdt->struct_len);
+    put_be32(fdt->buf + 16, 40u);
+    put_be32(fdt->buf + 20, LATA_FDT_VERSION);
+    put_be32(fdt->buf + 24, LATA_FDT_LAST_COMP_VERSION);
+    put_be32(fdt->buf + 28, fdt->boot_cpu);
+    put_be32(fdt->buf + 32, fdt->strings_len);
+    put_be32(fdt->buf + 36, fdt->struct_len);
     *size = struct_off + fdt->struct_len + fdt->strings_len;
     return !fdt->failed;
 }
@@ -203,6 +211,20 @@ void lata_fdt_prop_u64(LataFdt *fdt, const char *name, uint64_t value)
     uint32_t cells[2] = { (uint32_t)(value >> 32), (uint32_t)value };
 
     lata_fdt_prop_cells(fdt, name, cells, 2);
+}
+
+void lata_fdt_prop_empty(LataFdt *fdt, const char *name)
+{
+    uint32_t off;
+
+    lata_fdt_trace(name);
+    off = string_offset(fdt, name);
+    if (fdt->failed) {
+        return;
+    }
+    append_cell(fdt, LATA_FDT_PROP);
+    append_cell(fdt, 0);
+    append_cell(fdt, off);
 }
 
 void lata_fdt_prop_str(LataFdt *fdt, const char *name, const char *value)

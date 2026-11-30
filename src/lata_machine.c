@@ -788,7 +788,7 @@ int lata_machine_build_dtb(LataMachine *m)
      * whatever the guest places over low RAM. */
     lata_fdt_add_memreserve(&fdt, LATA_MACHINE_SPIN_RESERVE,
                             LATA_MACHINE_SPIN_RESERVE_SIZE);
-    lata_fdt_add_memreserve(&fdt, LATA_MACHINE_DTB_RESERVE,
+    lata_fdt_add_memreserve(&fdt, LATA_MACHINE_RAM_BASE + LATA_MACHINE_DTB_RESERVE,
                             LATA_MACHINE_DTB_SIZE);
     fdt.boot_cpu = m->boot_cpu;
 
@@ -800,7 +800,6 @@ int lata_machine_build_dtb(LataMachine *m)
 
     lata_fdt_begin_node(&fdt, "cpus");
     lata_fdt_prop_u32(&fdt, "#address-cells", 1);
-    lata_fdt_prop_u32(&fdt, "#size-cells", 0);
     lata_fdt_prop_u32(&fdt, "#size-cells", 0);
     static const char *const cpu_node_names[LATA_MACHINE_MAX_CPU] = {
         "cpu@0", "cpu@1", "cpu@2", "cpu@3"
@@ -838,7 +837,7 @@ int lata_machine_build_dtb(LataMachine *m)
     lata_fdt_begin_node(&fdt, "reserved-memory");
     lata_fdt_prop_u32(&fdt, "#address-cells", 2);
     lata_fdt_prop_u32(&fdt, "#size-cells", 2);
-    lata_fdt_prop_u32(&fdt, "ranges", 0);
+    lata_fdt_prop_empty(&fdt, "ranges");
     lata_fdt_begin_node(&fdt, "spin-table@80000000");
     {
         uint32_t reg[4] = {
@@ -849,17 +848,18 @@ int lata_machine_build_dtb(LataMachine *m)
         };
         lata_fdt_prop_cells(&fdt, "reg", reg, 4);
     }
-    lata_fdt_prop_str(&fdt, "no-map", "");
+    lata_fdt_prop_empty(&fdt, "no-map");
     lata_fdt_end_node(&fdt);
     lata_fdt_begin_node(&fdt, "dtb@80100000");
     {
         uint32_t reg[4] = {
-            0u, (uint32_t)LATA_MACHINE_DTB_RESERVE,
+            (uint32_t)(LATA_MACHINE_RAM_BASE >> 32),
+            (uint32_t)(LATA_MACHINE_RAM_BASE + LATA_MACHINE_DTB_RESERVE),
             0u, LATA_MACHINE_DTB_SIZE
         };
         lata_fdt_prop_cells(&fdt, "reg", reg, 4);
     }
-    lata_fdt_prop_str(&fdt, "no-map", "");
+    lata_fdt_prop_empty(&fdt, "no-map");
     lata_fdt_end_node(&fdt);
     lata_fdt_end_node(&fdt); /* reserved-memory */
 
@@ -882,12 +882,12 @@ int lata_machine_build_dtb(LataMachine *m)
     lata_fdt_prop_u32(&fdt, "#address-cells", 2);
     lata_fdt_prop_u32(&fdt, "#size-cells", 2);
     lata_fdt_prop_str(&fdt, "compatible", "simple-bus");
-    lata_fdt_prop_u32(&fdt, "ranges", 0); /* empty = identity */
+    lata_fdt_prop_empty(&fdt, "ranges"); /* empty = identity */
 
     lata_fdt_begin_node(&fdt, "interrupt-controller@1c000000");
     lata_fdt_prop_str(&fdt, "compatible", "arm,gic-400");
     lata_fdt_prop_u32(&fdt, "#interrupt-cells", 3);
-    lata_fdt_prop_str(&fdt, "interrupt-controller", "");
+    lata_fdt_prop_empty(&fdt, "interrupt-controller");
     lata_fdt_prop_u32(&fdt, "phandle", 1u);
     {
         uint32_t reg[8] = {
@@ -902,7 +902,7 @@ int lata_machine_build_dtb(LataMachine *m)
 
     lata_fdt_begin_node(&fdt, "uart@1c090000");
     lata_fdt_prop_str(&fdt, "compatible", "arm,sbsa-uart");
-    lata_fdt_prop_str(&fdt, "reg-shift", "2");
+    lata_fdt_prop_u32(&fdt, "reg-shift", 2);
     {
         uint32_t reg[4] = {
             0u, (uint32_t)LATA_FDT_UART_BASE,

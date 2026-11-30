@@ -65,6 +65,9 @@ void lata_fdt_end_node(LataFdt *fdt);
 void lata_fdt_prop_u32(LataFdt *fdt, const char *name, uint32_t value);
 void lata_fdt_prop_u64(LataFdt *fdt, const char *name, uint64_t value);
 void lata_fdt_prop_str(LataFdt *fdt, const char *name, const char *value);
+/* A present-but-zero-length property: `ranges` (identity mapping) and
+ * boolean flags like `no-map`. */
+void lata_fdt_prop_empty(LataFdt *fdt, const char *name);
 void lata_fdt_prop_cells(LataFdt *fdt, const char *name,
                          const uint32_t *cells, uint32_t count);
 #endif

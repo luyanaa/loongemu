@@ -269,6 +269,17 @@ int kmain(void)
     const uint64_t guest_len =
         (uint64_t)(uintptr_t)(lata_smp_guest_end - lata_smp_guest);
 
+#ifdef LATA_FORCE_NO_LBT
+    /* Debug image: run the software NZCV path on a host that has LBT (same
+     * switch as the ISA image). mainline QEMU advertises CPUCFG.2[22]=1 yet
+     * cannot decode LBT, so this is also what makes the image runnable on
+     * stock qemu-system-loongarch64. */
+    {
+        extern void lata_force_no_lbt(void);
+
+        lata_force_no_lbt();
+    }
+#endif
     g_machine = &m;
     latx_bare_uart_puts("lata-smp: start\n");
     latx_bare_uart_puts("lata-smp: step init\n");
