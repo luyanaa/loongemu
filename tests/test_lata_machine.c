@@ -32,7 +32,7 @@ static int failures;
         }                                                                   \
     } while (0)
 
-static uint8_t ram[16u << 20] __attribute__((aligned(4096)));
+static uint8_t ram[64u << 20] __attribute__((aligned(4096)));
 static LataMachine machine;
 
 /* Script state. */
@@ -406,6 +406,102 @@ static void scenario_wfi(void)
     (void)rc;
 }
 
+/* --- the kernel boot API: bootargs, initrd, direct Image boot ---------- */
+
+/* A byte pattern search over the built DTB (no libfdt here; the properties
+ * of interest are short strings and 8-byte big-endian cell pairs). */
+static int dtb_contains(const LataMachine *m, const void *pat, size_t len)
+{
+    const uint8_t *p = machine.sys.mem.ram +
+                       (m->dtb_addr - LATA_MACHINE_RAM_BASE);
+    size_t i;
+
+    if (m->dtb_size < len) {
+        return 0;
+    }
+    for (i = 0; i + len <= m->dtb_size; i++) {
+        if (memcmp(p + i, pat, len) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void scenario_boot_api(void)
+{
+    static const uint8_t initrd_blob[64] = {
+        'L', 'A', 'T', 'A', 1, 2, 3, 4
+    };
+    const uint64_t initrd_end_be = LATA_MACHINE_INITRD_BASE + 64u;
+    const uint8_t end_cells[8] = {
+        (uint8_t)(initrd_end_be >> 56), (uint8_t)(initrd_end_be >> 48),
+        (uint8_t)(initrd_end_be >> 40), (uint8_t)(initrd_end_be >> 32),
+        (uint8_t)(initrd_end_be >> 24), (uint8_t)(initrd_end_be >> 16),
+        (uint8_t)(initrd_end_be >> 8), (uint8_t)initrd_end_be
+    };
+    static const uint8_t kernel_image[] = { 0xd503201fu & 0xff, 0x1f, 0x03, 0xd5,
+                                            0xd65f03c0u & 0xff, 0xc0, 0x5f,
+                                            0xd6 };
+
+    /* Default: the built-in console command line. */
+    CHECK(lata_machine_build_dtb(&machine) == 1, "bootapi: dtb rebuilds");
+    CHECK(dtb_contains(&machine, "console=ttyAMA0 earlycon", 23),
+          "bootapi: the default bootargs is the console line");
+
+    /* The embedder's command line replaces it. */
+    lata_machine_set_bootargs(&machine, "console=ttyAMA0 quiet lata_test=1");
+    CHECK(lata_machine_build_dtb(&machine) == 1, "bootapi: dtb rebuilds");
+    CHECK(dtb_contains(&machine, "quiet lata_test=1", 17),
+          "bootapi: the embedder's bootargs lands in /chosen");
+    CHECK(!dtb_contains(&machine, "earlycon=pl11", 13),
+          "bootapi: the default line is gone when replaced");
+    /* An empty bootargs restores the default. */
+    lata_machine_set_bootargs(&machine, "");
+    CHECK(lata_machine_build_dtb(&machine) == 1, "bootapi: dtb rebuilds");
+    CHECK(dtb_contains(&machine, "earlycon=pl11", 13),
+          "bootapi: an empty bootargs restores the default");
+
+    /* No initrd: no initrd properties. */
+    CHECK(!dtb_contains(&machine, "linux,initrd-start", 18),
+          "bootapi: no initrd properties without an initrd");
+
+    /* Load one: bytes land, the properties appear, oversize is refused. */
+    CHECK(lata_machine_load_initrd(&machine, initrd_blob,
+                                   sizeof(initrd_blob)) == 1,
+          "bootapi: the initrd loads");
+    CHECK(memcmp(machine.sys.mem.ram +
+                     (LATA_MACHINE_INITRD_BASE - LATA_MACHINE_RAM_BASE),
+                 initrd_blob, sizeof(initrd_blob)) == 0,
+          "bootapi: the initrd bytes are in RAM at the fixed offset");
+    CHECK(machine.initrd_addr == LATA_MACHINE_INITRD_BASE &&
+              machine.initrd_size == sizeof(initrd_blob),
+          "bootapi: the initrd extent is recorded");
+    CHECK(lata_machine_build_dtb(&machine) == 1, "bootapi: dtb rebuilds");
+    CHECK(dtb_contains(&machine, "linux,initrd-start", 18) &&
+              dtb_contains(&machine, "linux,initrd-end", 16),
+          "bootapi: /chosen carries the initrd properties");
+    CHECK(dtb_contains(&machine, end_cells, 8),
+          "bootapi: initrd-end holds the big-endian cell pair");
+    CHECK(lata_machine_load_initrd(&machine, initrd_blob,
+                                   (64u << 20) + 1u) == 0,
+          "bootapi: an initrd larger than RAM is refused");
+
+    /* Direct Image boot: x0 = DTB, PC = the load address, EL1h masked. */
+    CHECK(lata_machine_load_kernel(&machine, kernel_image,
+                                   sizeof(kernel_image)) == 1,
+          "bootapi: the kernel loads");
+    machine.booted = false;
+    CHECK(lata_machine_boot_kernel(&machine) == 1,
+          "bootapi: the direct kernel boot programs the boot CPU");
+    CHECK(machine.cpu[0].env.pc == LATA_MACHINE_KERNEL_BASE,
+          "bootapi: the Image protocol starts at the load address");
+    CHECK(machine.cpu[0].env.xregs[0] == machine.dtb_addr,
+          "bootapi: the Image protocol takes the DTB in x0");
+    CHECK(machine.cpu[0].env.pstate == 0x3c5u,
+          "bootapi: the boot enters EL1h with DAIF masked");
+    CHECK(lata_machine_boot_kernel(NULL) == 0, "bootapi: NULL refused");
+}
+
 /* --- DTB and the SBSA boot protocol ------------------------------------ */
 
 static void scenario_dtb(void)
@@ -574,6 +670,7 @@ int main(void)
     scenario_timer();
     scenario_irq();
     scenario_wfi();
+    scenario_boot_api();
     printf("checks %d failures %d\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

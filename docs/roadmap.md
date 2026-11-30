@@ -218,10 +218,19 @@ Next round (one list, smallest bootable slice first):
    harts all wait returns "nothing runnable" instead of spinning; the
    embedder ticks the timer to create wake sources. Asserted by
    `scenario_irq` + `scenario_wfi` (test-lata-machine 91/0).
-3. **Kernel boot API** - `lata_machine_load_initrd()`, DTB `/chosen/initrd-start/end`,
-   bootargs passed by the embedder instead of hardcoded; then aim the harness at
-   `vmlinuz-virt` + `initramfs-virt` (Alpine netboot artifacts, 35 MB) and chase
-   earlycon output as the first milestone.
+3. **Kernel boot API** - DONE (this commit): `lata_machine_load_initrd()`
+   (fixed offset INITRD_BASE = RAM+32MB), `lata_machine_set_bootargs()`
+   (empty restores the console default), `lata_machine_boot_kernel()` (the
+   arm64 Image protocol: x0 = DTB, PC = load address, EL1h, DAIF masked),
+   and /chosen now carries `linux,initrd-start/end` as big-endian cell
+   pairs. Verified against the real Alpine artifact: `vmlinuz-virt` is an
+   EFI zboot container whose gzip payload extracts to a 34.4 MB plain
+   Image (`ARMd` magic, image_size 0x20d0000, 2MB-aligned load) - the
+   direct boot path needs ~256MB guest RAM for Image + initramfs. The
+   remaining work in this item is the harness integration: a bare
+   `lata-linux` image (under QEMU, like lata-smp-run) that loads the
+   extracted Image + initramfs-virt, installs the dispatcher and chases
+   earlycon output on the PL011.
 4. **Global reservation monitor (Stela-informed design)** - the reservation
    becomes machine-owned state, not the host's LLbit:
    - Per-machine `LataExclusiveMonitor`: reserved address + tag per vCPU,

@@ -664,6 +664,61 @@ int lata_machine_load_kernel(LataMachine *m, const uint8_t *image, uint64_t len)
     return 1;
 }
 
+int lata_machine_load_initrd(LataMachine *m, const uint8_t *image,
+                             uint64_t len)
+{
+    if (m == NULL || image == NULL || len == 0) {
+        return 0;
+    }
+    if (m->sys.mem.ram == NULL) {
+        return 0;
+    }
+    if (LATA_MACHINE_INITRD_BASE - LATA_MACHINE_RAM_BASE + len >
+        m->sys.mem.ram_size) {
+        return 0;
+    }
+    memcpy(m->sys.mem.ram + (LATA_MACHINE_INITRD_BASE - LATA_MACHINE_RAM_BASE),
+           image, (size_t)len);
+    m->initrd_addr = LATA_MACHINE_INITRD_BASE;
+    m->initrd_size = len;
+    m->initrd_loaded = true;
+    return 1;
+}
+
+void lata_machine_set_bootargs(LataMachine *m, const char *bootargs)
+{
+    if (m == NULL) {
+        return;
+    }
+    m->bootargs[0] = '\0';
+    if (bootargs != NULL) {
+        strncpy(m->bootargs, bootargs, sizeof(m->bootargs) - 1u);
+        m->bootargs[sizeof(m->bootargs) - 1u] = '\0';
+    }
+}
+
+int lata_machine_boot_kernel(LataMachine *m)
+{
+    LataMachineCpu *boot;
+
+    if (m == NULL || !m->kernel_loaded || !m->dtb_ready) {
+        return 0;
+    }
+    boot = &m->cpu[m->boot_cpu];
+    /* The arm64 Image boot protocol: x0 = DTB, PC = the load address,
+     * EL1h with DAIF masked. */
+    boot->env.xregs[0] = m->dtb_addr;
+    boot->env.xregs[1] = 0;
+    boot->env.xregs[2] = 0;
+    boot->env.xregs[3] = 0;
+    boot->env.pc = m->kernel_entry;
+    boot->env.pstate = 0x3c5u;
+    boot->online = true;
+    lata_hart_set_command(&boot->park, LATA_HART_RUN);
+    m->booted = true;
+    return 1;
+}
+
 uint64_t lata_machine_release_addr(uint32_t cpu_index)
 {
     return LATA_MACHINE_RELEASE_BASE + UINT64_C(8) * cpu_index;
@@ -925,7 +980,26 @@ int lata_machine_build_dtb(LataMachine *m)
 
     lata_fdt_begin_node(&fdt, "chosen");
     lata_fdt_prop_str(&fdt, "stdout-path", "uart@1c090000");
-    lata_fdt_prop_str(&fdt, "bootargs", "console=ttyAMA0 earlycon=pl11,mmio32,0x1c090000");
+    /* The embedder's command line when set; the console default otherwise. */
+    lata_fdt_prop_str(&fdt, "bootargs",
+                      m->bootargs[0] != '\0'
+                          ? m->bootargs
+                          : "console=ttyAMA0 earlycon=pl11,mmio32,0x1c090000");
+    if (m->initrd_loaded) {
+        /* #address-cells/#size-cells = 2: u64 values as big-endian cell
+         * pairs (the FDT is big-endian; the initrd itself sits at the fixed
+         * RAM offset the kernel reads from these properties). */
+        uint32_t start[2] = {
+            (uint32_t)(m->initrd_addr >> 32), (uint32_t)m->initrd_addr
+        };
+        uint32_t end[2] = {
+            (uint32_t)((m->initrd_addr + m->initrd_size) >> 32),
+            (uint32_t)(m->initrd_addr + m->initrd_size)
+        };
+
+        lata_fdt_prop_cells(&fdt, "linux,initrd-start", start, 2);
+        lata_fdt_prop_cells(&fdt, "linux,initrd-end", end, 2);
+    }
     lata_fdt_end_node(&fdt);
 
     lata_fdt_begin_node(&fdt, "memory@80000000");

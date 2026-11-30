@@ -42,6 +42,9 @@ extern "C" {
 #define LATA_MACHINE_FIRMWARE_BASE LATA_MACHINE_RAM_BASE
 #define LATA_MACHINE_KERNEL_BASE (LATA_MACHINE_RAM_BASE + UINT64_C(0x00200000))
 #define LATA_MACHINE_FIRMWARE_MAX UINT64_C(0x00200000)
+/* The initial ramdisk: loaded here and published through /chosen
+ * (linux,initrd-start/end), the arm64 Image boot protocol. */
+#define LATA_MACHINE_INITRD_BASE (LATA_MACHINE_RAM_BASE + UINT64_C(0x02000000))
 #define LATA_MACHINE_DTB_SIZE (64u << 10)
 #define LATA_MACHINE_DTB_RESERVE UINT64_C(0x00100000)
 #define LATA_MACHINE_UART_BASE UINT64_C(0x1c090000) /* SBSA PL011 */
@@ -214,8 +217,11 @@ typedef struct LataMachine {
     uint64_t kernel_entry;
     uint64_t dtb_addr;
     uint64_t dtb_size;
+    uint64_t initrd_addr;
+    uint64_t initrd_size;
     bool firmware_loaded;
     bool kernel_loaded;
+    bool initrd_loaded;
     bool dtb_ready;
     bool booted;
     /* Set by lata_machine_mmu_ops_enable(): dispatch_once re-installs the
@@ -268,6 +274,22 @@ int lata_machine_load_firmware(LataMachine *m, const uint8_t *image,
                                uint64_t len);
 int lata_machine_load_kernel(LataMachine *m, const uint8_t *image,
                              uint64_t len);
+/*
+ * The initial ramdisk: copied to LATA_MACHINE_INITRD_BASE and published
+ * through /chosen (linux,initrd-start/end) by the next build_dtb. Returns 0
+ * when the image does not fit in RAM.
+ */
+int lata_machine_load_initrd(LataMachine *m, const uint8_t *image,
+                             uint64_t len);
+/* Boot command line for /chosen/bootargs; empty restores the built-in
+ * console default. Truncated at 255 bytes. */
+void lata_machine_set_bootargs(LataMachine *m, const char *bootargs);
+/*
+ * Boot a loaded arm64 Image directly (no firmware): x0 = DTB address, PC =
+ * the Image's load address, EL1h with DAIF masked (the arm64 boot
+ * protocol). Returns 0 when no kernel is loaded.
+ */
+int lata_machine_boot_kernel(LataMachine *m);
 int lata_machine_build_dtb(LataMachine *m);
 /* Program the boot CPU: x0 = DTB address, PC = firmware entry, EL1h. */
 int lata_machine_boot(LataMachine *m);
