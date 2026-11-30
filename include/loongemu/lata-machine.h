@@ -216,6 +216,9 @@ typedef struct LataMachine {
     bool kernel_loaded;
     bool dtb_ready;
     bool booted;
+    /* Set by lata_machine_mmu_ops_enable(): dispatch_once re-installs the
+     * translating mem-ops on the (lazily created, rebindable) context. */
+    bool mmu_ops_installed;
     bool failed;
     bool trapped;
     uint64_t trap_count;
@@ -297,6 +300,45 @@ uint64_t lata_machine_holding_pen_addr(uint32_t cpu_index);
 /* SEV: wake every online-but-parked CPU (the event the guest's SEV
  * instruction names; the translator lowers it to this hook). */
 void lata_machine_sev(LataMachine *m);
+
+/* ---- Stage-1 MMU (guest sysregs -> arm64 walker -> SoftTLB) ------------ */
+
+/* The EL1 system registers the MMU path consumes. The bare guest sets them
+ * through this API (the translator lowers MSR/MRS of these encodings to it);
+ * everything else stays untranslated. */
+typedef enum LataSysReg {
+    LATA_SYSREG_SCTLR_EL1 = 0,
+    LATA_SYSREG_TCR_EL1,
+    LATA_SYSREG_TTBR0_EL1,
+    LATA_SYSREG_TTBR1_EL1,
+    LATA_SYSREG_MAIR_EL1,
+} LataSysReg;
+
+/* TLBI operations the guest issues; each invalidates the SoftTLB. */
+typedef enum LataTlbiOp {
+    LATA_TLBI_VMALLE1 = 0, /* all of EL1&0 */
+    LATA_TLBI_VAE1 = 1,    /* one VA (arg), current ASID */
+    LATA_TLBI_ASIDE1 = 2,  /* one ASID (arg) */
+} LataTlbiOp;
+
+/* Write one of the MMU sysregs for CPU `cpu` (no effect on bad arguments). */
+void lata_machine_sysreg_write(LataMachine *m, uint32_t cpu, LataSysReg reg,
+                               uint64_t value);
+uint64_t lata_machine_sysreg_read(LataMachine *m, uint32_t cpu,
+                                  LataSysReg reg);
+/* A TLBI from CPU `cpu`: drops the SoftTLB entries the operation names. */
+void lata_machine_tlbi(LataMachine *m, uint32_t cpu, LataTlbiOp op,
+                       uint64_t arg);
+/* Route the machine's guest memory through the Stage-1 walker: the checked
+ * mem-ops become translating (MMU off = identity, as before) and the guest
+ * fetch hook walks too. Call once after init, before dispatching. */
+void lata_machine_mmu_ops_enable(LataMachine *m);
+/* The translating ops themselves (defined in src/lata_mmu.c); dispatch_once
+ * installs them on the bound context when mmu_ops_installed is set. */
+extern const struct LataGuestMemOps lata_machine_guest_mem_ops;
+/* The guest instruction-fetch hook (weak in the bare images; the MMU module
+ * overrides it strongly: walk the fetch VA when the guest MMU is on). */
+uint32_t lata_guest_ldl(uint64_t addr);
 /* Guest MMIO routing: the exit device, the GIC frames and the per-CPU timer
  * bank. `cpu` is the accessing vCPU (it selects the banked GICC frame and the
  * timer bank, and is the SGIR sender identity). After a GIC write the machine

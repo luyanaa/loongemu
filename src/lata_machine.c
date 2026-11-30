@@ -1003,6 +1003,11 @@ static int dispatch_once(LataMachine *m, uint32_t cpu_index)
         if (m->dispatch_bind != NULL) {
             m->dispatch_bind(m->bind_opaque, &hart->env);
         }
+        if (m->mmu_ops_installed) {
+            /* The context may have been (re)created by the bind: the
+             * translating mem-ops must be on whatever context will run. */
+            lata_set_guest_mem_ops(&lata_machine_guest_mem_ops);
+        }
         (void)lata_dispatch_step(m->dispatch);
     } else if (m->enter_tb != NULL) {
         m->enter_tb(&hart->env, NULL);

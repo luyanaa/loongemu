@@ -104,6 +104,13 @@ typedef struct LataGuestMemOps {
 
 extern const LataGuestMemOps lata_default_guest_mem_ops;
 
+/* The bare-build allocator (defined in target/arm/lata/mem.c; mm_realloc in
+ * latx/runtime/state.c's shape). Retained translator sources call these; the
+ * declarations live here so those sources need no LATX-side header. */
+void *mm_calloc(int num, int size);
+void *mm_realloc(void *ptr, int size);
+void mm_free(void *ptr);
+
 void lata_set_guest_mem_ops(const LataGuestMemOps *ops);
 const LataGuestMemOps *lata_get_guest_mem_ops(void);
 

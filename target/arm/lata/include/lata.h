@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #include "qemu/osdep.h"
-#include "mem.h"
+#include "lata-mem.h"
 #include "ir2.h"
 #include "la-append.h"
 #include "reg-alloc.h"

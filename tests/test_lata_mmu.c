@@ -1,0 +1,261 @@
+/*
+ * LATA Stage-1 MMU through the machine (goal item 5).
+ *
+ * The scenario is the guest kernel's own early boot: it places page tables in
+ * RAM, writes the MMU sysregs through the machine's sysreg API, and then
+ * every access the guest mem-ops handle walks (or hits the SoftTLB). Pinned
+ * here:
+ *
+ *   - MMU off: identity behaviour, byte-for-byte the default provider's;
+ *   - a mapped page translates VA -> PA for load and store;
+ *   - an unmapped VA is a translation fault, a RO page write a permission
+ *     fault, and a guest-mapped-but-not-RAM PA reports unmapped;
+ *   - a cross-page span needs every page mapped;
+ *   - SCTLR_EL1.M gates the whole thing;
+ *   - a TLBI makes a remap visible on the next access;
+ *   - the fetch hook walks too: an unmapped PC reads as 0.
+ */
+#include <stdio.h>
+#include <string.h>
+
+#include "loongemu/lata-machine.h"
+#include "loongemu/arm64_paging.h"
+#include "../target/arm/lata/include/lata-mem.h"
+
+static int checks;
+static int failures;
+
+#define CHECK(cond, msg)                                                     \
+    do {                                                                     \
+        checks++;                                                            \
+        if (!(cond)) {                                                       \
+            failures++;                                                      \
+            printf("LATA-MMU: FAIL %s\n", msg);                              \
+        }                                                                    \
+    } while (0)
+
+/* Page-table geometry (4 KiB granule, 48-bit VA, T0SZ=16, 4 levels). */
+#define T0SZ 16u
+#define TCR_CONFIG ((uint64_t)(T0SZ)) /* TG0=4K (00), T1SZ=0 */
+
+/* Descriptor attribute bits (the walker's expectations, MAIR-normal). */
+#define PTE_TYPE_PAGE UINT64_C(0x3)    /* valid + page (walker leaf form) */
+#define PTE_VALID UINT64_C(0x1)
+#define PTE_TABLE UINT64_C(0x2)
+#define PTE_AF UINT64_C(0x400)         /* access flag */
+#define PTE_SH_INNER UINT64_C(0x300) /* SH bits [9:8] = 0b11 */  /* SH = 0b11 */
+#define PTE_AP_RW (UINT64_C(0) << 6)   /* EL1 rw, EL0 none */
+#define PTE_AP_RO (UINT64_C(2) << 6)   /* EL1 ro */
+#define PTE_ATTR_NORM (UINT64_C(4) << 2)
+/* This walker's leaf convention (pinned by test_arm64_paging): a 4 KiB page
+ * at the last level carries desc&3 == 3. */
+
+static uint64_t pa_of(LataMachine *m, uint64_t off)
+{
+    return LATA_MACHINE_RAM_BASE + off;
+}
+
+/* Build a one-page level-3 mapping: va -> pa. Intermediate tables come from
+ * a bump allocator (one fresh page each), l0 is the level-0 root. */
+static uint64_t pt_bump; /* RAM offset of the next free page-table page */
+
+static void map_page(LataMachine *m, uint64_t l0, uint64_t va, uint64_t pa,
+                     bool ro)
+{
+    uint8_t *ram = m->sys.mem.ram;
+    uint64_t idx[4];
+    uint64_t desc;
+    uint64_t tables[4];
+    int level;
+
+    idx[0] = (va >> 39) & 0x1ffu;
+    idx[1] = (va >> 30) & 0x1ffu;
+    idx[2] = (va >> 21) & 0x1ffu;
+    idx[3] = (va >> 12) & 0x1ffu;
+
+    tables[0] = l0;
+    for (level = 0; level < 3; level++) {
+        uint64_t off = (tables[level] - LATA_MACHINE_RAM_BASE) +
+                       8u * idx[level];
+        uint64_t d;
+
+        memcpy(&d, ram + off, 8);
+        if ((d & PTE_VALID) == 0) {
+            uint64_t next = LATA_MACHINE_RAM_BASE + pt_bump;
+
+            pt_bump += 0x1000u;
+            d = next | PTE_VALID | PTE_TABLE;
+            memcpy(ram + off, &d, 8);
+        }
+        tables[level + 1] = d & UINT64_C(0x000ffffffffff000);
+    }
+    desc = pa | PTE_TYPE_PAGE | PTE_AF | PTE_SH_INNER | PTE_ATTR_NORM |
+           (ro ? PTE_AP_RO : PTE_AP_RW);
+    {
+        uint64_t off = (tables[3] - LATA_MACHINE_RAM_BASE) + 8u * idx[3];
+
+        memcpy(ram + off, &desc, 8);
+    }
+}
+
+int main(void)
+{
+    static uint8_t ram[4u << 20];
+    LataMachine machine;
+    LataMachine *m = &machine;
+    CPUARMState *env;
+    const uint64_t l0 = pa_of(NULL, 0x100000); /* set after init */
+    /* Low-half VAs (bit 55 clear -> TTBR0); the TTBR1 case is checked
+     * separately at the end. */
+    uint64_t code_va = UINT64_C(0x40010000);
+    uint64_t data_va = UINT64_C(0x40020000);
+    uint64_t ro_va = UINT64_C(0x40030000);
+    uint64_t unmapped_va = UINT64_C(0x40040000);
+    uint64_t val = 0;
+
+    /* Machine init: 4 MiB RAM, one CPU. */
+    CHECK(lata_machine_init(m, ram, sizeof(ram), 1, NULL, 0) == 1,
+          "machine init");
+    env = &m->cpu[0].env;
+    lata_machine_mmu_ops_enable(m);
+
+    /* Page tables: L0 root at RAM+0x100000, intermediates bump-allocated
+     * from 0x101000 upward. */
+    memset(ram, 0, sizeof(ram));
+    pt_bump = 0x101000u;
+
+    /* ---- MMU off: identity ------------------------------------------- */
+    {
+        uint64_t probe_va = LATA_MACHINE_RAM_BASE + 0x1234;
+
+        ram[0x1234] = 0x5a;
+        CHECK(lata_guest_mem_load(env, probe_va, 1, false, &val) ==
+                  LATA_MEM_OK,
+              "MMU off: identity load works");
+        CHECK(val == 0x5a, "MMU off: identity load reads the byte");
+        CHECK(lata_guest_mem_probe(env, UINT64_C(0x100000000), 1, false,
+                                   false) == LATA_MEM_FAULT_UNMAPPED,
+              "MMU off: the default address rules apply");
+    }
+
+    /* ---- Build tables, write sysregs, enable ------------------------- */
+    map_page(m, l0, data_va, pa_of(m, 0x200000), false);
+    map_page(m, l0, ro_va, pa_of(m, 0x210000), true);
+    map_page(m, l0, code_va, pa_of(m, 0x220000), false);
+
+    lata_machine_sysreg_write(m, 0, LATA_SYSREG_TTBR0_EL1, l0);
+    lata_machine_sysreg_write(m, 0, LATA_SYSREG_TCR_EL1, TCR_CONFIG);
+    lata_machine_sysreg_write(m, 0, LATA_SYSREG_MAIR_EL1, 0);
+    CHECK(lata_machine_sysreg_read(m, 0, LATA_SYSREG_TTBR0_EL1) == l0,
+          "TTBR0 round-trips");
+    /* With SCTLR.M clear the identity model applies: data_va (0x40020000)
+     * is below the RAM base, so it is not mapped at all. */
+    CHECK(lata_guest_mem_load(env, data_va, 4, false, &val) ==
+              LATA_MEM_FAULT_UNMAPPED,
+          "MMU on but SCTLR.M clear: the identity rules apply");
+
+    /* Identity rules still apply to the (unmapped) identity address. */
+    CHECK(lata_guest_mem_probe(env, LATA_MACHINE_RAM_BASE + 0x1234, 1, false,
+                               false) == LATA_MEM_OK,
+          "SCTLR.M clear: the identity probe");
+
+    lata_machine_sysreg_write(m, 0, LATA_SYSREG_SCTLR_EL1, 1u); /* M=1 */
+    CHECK((lata_machine_sysreg_read(m, 0, LATA_SYSREG_SCTLR_EL1) & 1u) == 1u,
+          "SCTLR round-trips");
+
+    /* ---- Mapped page: VA -> PA for load and store -------------------- */
+    CHECK(lata_guest_mem_probe(env, data_va, 4, false, false) == LATA_MEM_OK,
+          "a mapped page probes OK");
+    {
+        uint8_t *pa_bytes = ram + 0x200000;
+
+        pa_bytes[0] = 0x11;
+        pa_bytes[1] = 0x22;
+        pa_bytes[2] = 0x33;
+        pa_bytes[3] = 0x44;
+        CHECK(lata_guest_mem_load(env, data_va, 4, false, &val) ==
+                  LATA_MEM_OK,
+              "a mapped load walks");
+        CHECK(val == 0x44332211, "the load reads the PA's bytes");
+
+        CHECK(lata_guest_mem_store(env, data_va + 8, 8,
+                                   UINT64_C(0x1122334455667788)) ==
+                  LATA_MEM_OK,
+              "a mapped store walks");
+        uint64_t stored = 0;
+        memcpy(&stored, ram + 0x200008, 8);
+        CHECK(stored == UINT64_C(0x1122334455667788),
+              "the store lands at the PA");
+    }
+
+    /* ---- Faults ------------------------------------------------------- */
+    CHECK(lata_guest_mem_probe(env, unmapped_va, 4, false, false) ==
+              LATA_MEM_FAULT_TRANSLATION,
+          "an unmapped VA is a translation fault");
+    CHECK(lata_guest_mem_probe(env, ro_va, 4, true, false) ==
+              LATA_MEM_FAULT_PERMISSION,
+          "a RO write is a permission fault");
+    CHECK(lata_guest_mem_probe(env, ro_va, 4, false, false) == LATA_MEM_OK,
+          "a RO read is fine");
+    {
+        /* A guest-mapped PA outside RAM: the walk succeeds, the access
+         * cannot land. */
+        map_page(m, l0, UINT64_C(0x40050000), UINT64_C(0x100000000), false);
+        lata_machine_tlbi(m, 0, LATA_TLBI_VMALLE1, 0);
+        CHECK(lata_guest_mem_probe(env, UINT64_C(0x40050000), 4,
+                                   false, false) == LATA_MEM_FAULT_UNMAPPED,
+              "a mapped-but-not-RAM PA reports unmapped");
+    }
+
+    /* ---- Cross-page span ---------------------------------------------- */
+    {
+        uint64_t edge = data_va + 0x0ffc; /* 8 bytes: 4 in this, 4 next page */
+
+        /* The next page is unmapped: the whole span faults. */
+        CHECK(lata_guest_mem_probe(env, edge, 8, false, false) ==
+                  LATA_MEM_FAULT_TRANSLATION,
+              "a cross-page span onto an unmapped page faults");
+        map_page(m, l0, data_va + 0x1000, pa_of(m, 0x230000), false);
+        lata_machine_tlbi(m, 0, LATA_TLBI_VMALLE1, 0);
+        CHECK(lata_guest_mem_probe(env, edge, 8, false, false) == LATA_MEM_OK,
+              "both pages mapped: the span probes OK");
+    }
+
+    /* ---- TLBI: a remap becomes visible -------------------------------- */
+    {
+        map_page(m, l0, data_va, pa_of(m, 0x240000), false); /* remap */
+        lata_machine_tlbi(m, 0, LATA_TLBI_VAE1, data_va);
+        ram[0x240000] = 0x99;
+        CHECK(lata_guest_mem_load(env, data_va, 1, false, &val) ==
+                  LATA_MEM_OK,
+              "the remapped load walks");
+        CHECK(val == 0x99, "after TLBI the new PA answers");
+    }
+
+    /* ---- Fetch walks too ---------------------------------------------- */
+    {
+        uint32_t insn = 0xd503201fu; /* nop */
+        memcpy(ram + 0x220000, &insn, 4);
+        CHECK(lata_guest_ldl(code_va) == insn,
+              "the fetch hook translates (mapped PC)");
+        CHECK(lata_guest_ldl(unmapped_va) == 0,
+              "the fetch hook faults on an unmapped PC");
+    }
+
+    /* ---- TTBR1 split: a high VA (bit 55 set) walks TTBR1 -------------- */
+    {
+        /* 0xffffff8040000000 is a canonical TTBR1-half VA for a 48-bit VA
+         * space. TTBR1 is still zero (empty tables): the walk must fault,
+         * not fall through to TTBR0's mappings. */
+        uint64_t high_va = UINT64_C(0xffffff8040000000);
+
+        CHECK(lata_machine_sysreg_read(m, 0, LATA_SYSREG_TTBR1_EL1) == 0,
+              "TTBR1 is unset so far");
+        CHECK(lata_guest_mem_probe(env, high_va, 4, false, false) ==
+                  LATA_MEM_FAULT_TRANSLATION,
+              "a TTBR1 VA walks TTBR1's (empty) tables");
+    }
+
+    printf("checks %d failures %d\n", checks, failures);
+    return failures == 0 ? 0 : 1;
+}

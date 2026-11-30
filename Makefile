@@ -18,7 +18,7 @@ LLD_PREFIX ?= $(shell brew --prefix lld 2>/dev/null)
 LD_LLD   ?= $(if $(LLD_PREFIX),$(LLD_PREFIX)/bin/ld.lld,ld.lld)
 QEMU_PREFIX ?= $(shell brew --prefix qemu 2>/dev/null)
 
-.PHONY: all test test-pvir test-fpsr test-riscv-sbi test-riscv-virtio test-riscv-acpi test-riscv-plic test-riscv-uart test-riscv-clint test-riscv-fw test-sve-decode test-sve-pvir test-sve-helper-support test-sve-helper-lifecycle test-vcache test-arm-state test-cpu test-lapaging test-pci-host test-hyperv test-tbc test-soft-ras test-p0 test-plv3-isolation tb-sys-run tb-sys-smp-run vmm-efi vmm-boot vmm-integrated vmm-integrated-boot vmm-loader vmm-loader-boot test-paging test-libc test-libm test-loongarch test-loongarch-fallback efi-selftest efi-boot test-latr latr-core latr-isa-image latr-isa-run latr-riscv-ref latr-check latr-boot-image latr-boot-run latr-sys-ref latr-sys-run latr-sys-diff latr-opensbi-image latr-opensbi-run latr-opensbi-trace latr-opensbi-trace-run latr-opensbi-test test-latm test-latm-decode latm-core latm-isa-image latm-isa-run latm-riscv-ref clean
+.PHONY: test-lata-mmu all test test-pvir test-fpsr test-riscv-sbi test-riscv-virtio test-riscv-acpi test-riscv-plic test-riscv-uart test-riscv-clint test-riscv-fw test-sve-decode test-sve-pvir test-sve-helper-support test-sve-helper-lifecycle test-vcache test-arm-state test-cpu test-lapaging test-pci-host test-hyperv test-tbc test-soft-ras test-p0 test-plv3-isolation tb-sys-run tb-sys-smp-run vmm-efi vmm-boot vmm-integrated vmm-integrated-boot vmm-loader vmm-loader-boot test-paging test-libc test-libm test-loongarch test-loongarch-fallback efi-selftest efi-boot test-latr latr-core latr-isa-image latr-isa-run latr-riscv-ref latr-check latr-boot-image latr-boot-run latr-sys-ref latr-sys-run latr-sys-diff latr-opensbi-image latr-opensbi-run latr-opensbi-trace latr-opensbi-trace-run latr-opensbi-test test-latm test-latm-decode latm-core latm-isa-image latm-isa-run latm-riscv-ref clean
 
 all: test
 
@@ -144,6 +144,7 @@ test-lata-machine: build/test_lata_machine
 
 build/test_lata_machine: tests/test_lata_machine.c src/lata_machine.c \
                          src/lata_dispatch.c src/lata_gic.c src/lata_timer.c \
+                         src/arm64_paging.c \
                          target/arm/lata/lata-fdt.c \
                          include/loongemu/lata-machine.h \
                          include/loongemu/lata_dispatch.h \
@@ -159,6 +160,7 @@ build/test_lata_machine: tests/test_lata_machine.c src/lata_machine.c \
 	      -Ilata/compat -Ilatx/upstream/include -Itarget/arm/lata -Itarget/arm/lata/include \
 	      -Ishared/backend/loongarch/include -Ishared/pvir/include -I. \
 	      tests/test_lata_machine.c src/lata_machine.c src/lata_dispatch.c \
+	      src/lata_mmu.c src/arm64_paging.c \
 	      src/tb_cache.c src/lata_gic.c src/lata_timer.c \
 	      target/arm/lata/lata.c target/arm/lata/lata-fdt.c \
 	      target/arm/lata/mem.c \
@@ -538,6 +540,57 @@ build/test_arm64_paging: tests/test_arm64_paging.c src/arm64_paging.c include/lo
 # callback, so the descriptor interpretation is checked without a machine.
 test-arm64-paging: build/test_arm64_paging
 	./build/test_arm64_paging
+
+# LATA Stage-1 MMU through the machine: sysregs -> SoftTLB -> walker -> RAM,
+# exercised through the translating guest mem-ops (data) and the fetch hook.
+build/test_lata_mmu: tests/test_lata_mmu.c src/lata_mmu.c src/lata_machine.c \
+                     src/lata_dispatch.c src/lata_gic.c src/lata_timer.c \
+                     src/tb_cache.c src/arm64_paging.c \
+                     target/arm/lata/lata.c target/arm/lata/lata-fdt.c \
+                     target/arm/lata/mem.c \
+                     target/arm/lata/translator/tb-insn-map.c \
+                     target/arm/lata/translator/reg-alloc.c \
+                     target/arm/lata/translator/macro-helper.c \
+                     target/arm/lata/translator/sve-helper.c \
+                     target/arm/lata/translator/sve-helper-support.c \
+                     target/arm/lata/ftemp-snapshot.c \
+                     lata/vcache.c lata/runtime.c \
+                     shared/backend/loongarch/ir2.c \
+                     shared/backend/loongarch/ir2-assemble.c \
+                     shared/backend/loongarch/la-append.c \
+                     shared/pvir/src/pvir.c \
+                     latx/runtime/cpu_features.c \
+                     include/loongemu/lata-machine.h \
+                     include/loongemu/arm64_paging.h
+	@mkdir -p build
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -pthread -I include \
+	      -Wno-unused-parameter -Wno-unused-function \
+	      -Wno-initializer-overrides -Wno-sign-compare \
+	      -Wno-deprecated-non-prototype \
+	      -iquote latx/compat -iquote latx/compat/include \
+	      -Ilata/compat -Ilatx/upstream/include -Itarget/arm/lata \
+	      -Itarget/arm/lata/include \
+	      -Ishared/backend/loongarch/include -Ishared/pvir/include -I. \
+	      tests/test_lata_mmu.c src/lata_mmu.c src/lata_machine.c \
+	      src/lata_dispatch.c src/lata_gic.c src/lata_timer.c \
+	      src/tb_cache.c src/arm64_paging.c \
+	      target/arm/lata/lata.c target/arm/lata/lata-fdt.c \
+	      target/arm/lata/mem.c \
+	      target/arm/lata/translator/tb-insn-map.c \
+	      target/arm/lata/translator/reg-alloc.c \
+	      target/arm/lata/translator/macro-helper.c \
+	      target/arm/lata/translator/sve-helper.c \
+	      target/arm/lata/translator/sve-helper-support.c \
+	      target/arm/lata/ftemp-snapshot.c \
+	      lata/vcache.c lata/runtime.c \
+	      shared/backend/loongarch/ir2.c \
+	      shared/backend/loongarch/ir2-assemble.c \
+	      shared/backend/loongarch/la-append.c \
+	      shared/pvir/src/pvir.c \
+	      latx/runtime/cpu_features.c -o $@
+
+test-lata-mmu: build/test_lata_mmu
+	./build/test_lata_mmu
 
 # Assemble the hardware back end for LoongArch with the LBT extension enabled
 # and prove the expected instructions really reach the object.
@@ -933,6 +986,15 @@ build/lata_gic_bare.o: src/lata_gic.c include/loongemu/lata_gic.h
 	@mkdir -p build
 	$(CLANG) $(LATA_BARE_CFLAGS) -c $< -o $@
 
+build/lata_mmu_bare.o: src/lata_mmu.c include/loongemu/lata-machine.h \
+                       include/loongemu/arm64_paging.h
+	@mkdir -p build
+	$(CLANG) $(LATA_BARE_CFLAGS) -Iinclude -DLATA_MACHINE_NO_FETCH_HOOK -c $< -o $@
+
+build/lata_paging_bare.o: src/arm64_paging.c include/loongemu/arm64_paging.h
+	@mkdir -p build
+	$(CLANG) $(LATA_BARE_CFLAGS) -Iinclude -c $< -o $@
+
 build/lata_timer_bare.o: src/lata_timer.c include/loongemu/lata_timer.h
 	@mkdir -p build
 	$(CLANG) $(LATA_BARE_CFLAGS) -c $< -o $@
@@ -944,6 +1006,7 @@ build/lata_fdt_bare.o: target/arm/lata/lata-fdt.c target/arm/lata/include/lata-f
 build/bare_lata_smp.elf: baremetal/bare/lata_smp_test.c \
                          build/lata_smp_blob.o \
                          build/lata_machine_bare.o build/lata_gic_bare.o \
+                         build/lata_mmu_bare.o build/lata_paging_bare.o \
                          build/lata_timer_bare.o build/lata_fdt_bare.o \
                          lata-core \
                          build/lata_miniglib.o build/lata_libc_min.o \
@@ -953,6 +1016,7 @@ build/bare_lata_smp.elf: baremetal/bare/lata_smp_test.c \
 	$(LD_LLD) --emit-relocs -T baremetal/bare/bare.lds -e _start \
 	   build/lata_smp_test.o build/lata_smp_blob.o \
 	   build/lata_machine_bare.o build/lata_gic_bare.o \
+	   build/lata_mmu_bare.o build/lata_paging_bare.o \
 	   build/lata_timer_bare.o build/lata_fdt_bare.o \
 	   build/lata_miniglib.o build/lata_libc_min.o \
 	   lata/build/liblata_core.a -o $@

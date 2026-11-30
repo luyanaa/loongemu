@@ -382,5 +382,9 @@ int kmain(void)
     uart_putdec((uint64_t)failures);
     latx_bare_uart_puts("\n");
     latx_bare_uart_puts(failures == 0 ? "lata-smp: PASS\n" : "lata-smp: FAIL\n");
+    /* The run script's done token: it must appear in the serial log before
+     * the exit device stops the machine, or the script reports a premature
+     * QEMU exit even on a green run. */
+    latx_bare_uart_puts("lata-smp: done\n");
     return failures == 0 ? 0 : 1;
 }

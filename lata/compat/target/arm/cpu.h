@@ -118,6 +118,13 @@ typedef struct CPUARMState {
     uint64_t spsr_el1;
     /* PC of the FP instruction that may raise a trap (set by its lowering). */
     uint64_t fp_trap_pc;
+    /* Stage-1 MMU state (the walker reads these; see loongemu/lata-machine.h
+     * for the sysreg write path that fills them). */
+    uint64_t sctlr_el1;
+    uint64_t tcr_el1;
+    uint64_t ttbr0_el1;
+    uint64_t ttbr1_el1;
+    uint64_t mair_el1;
 } CPUARMState;
 
 static inline void arm_sve_set_cpacr_el1_zen(CPUARMState *env, unsigned zen)

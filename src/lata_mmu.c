@@ -1,0 +1,585 @@
+/*
+ * LATA Stage-1 MMU wiring: guest sysregs -> SoftTLB -> arm64 walker -> RAM.
+ *
+ * The walker (loongemu/arm64_paging.h) turns a guest VA into a guest PA and
+ * reports the fault the hardware would raise; this file connects it to the
+ * machine's RAM and publishes the translating LataGuestMemOps the translator's
+ * memory helpers call. Until SCTLR_EL1.M is set the ops behave exactly like
+ * the default identity provider, so a bare-metal guest is unaffected.
+ *
+ * First version = checked slow path only: every access walks or hits the
+ * SoftTLB, and the direct-span policy stays NULL. The fetch hook
+ * (lata_guest_ldl) walks as well, so instruction fetch honours the guest MMU.
+ *
+ * One machine per process is assumed (the bare harness runs one); the module
+ * keeps the machine pointer the ops and the fetch hook resolve state through.
+ */
+#include <string.h>
+
+#include "loongemu/lata-machine.h"
+#include "loongemu/arm64_paging.h"
+#include "loongemu/lata_gic.h"
+/* The bound translate context (fetch-side cpu_state) and the guest-mem
+ * status/ops vocabulary; explicit path so -I dirs cannot shadow them. */
+#include "../target/arm/lata/include/lata.h"
+#include "../target/arm/lata/include/lata-mem.h"
+
+#define LATA_MMU_MIN(a, b) (((a) < (b)) ? (a) : (b))
+
+/* ---- Module state ------------------------------------------------------ */
+
+static LataMachine *g_mmu_machine;
+
+/* Direct-mapped SoftTLB: one entry per hash bucket, tagged with the
+ * generation so a TLBI invalidates wholesale without touching the array. */
+#define LATA_SOFTTLB_BUCKETS 256
+typedef struct LataSoftTlbEntry {
+    uint64_t va_page;
+    uint64_t pa_page;
+    uint32_t perm;    /* effective R/W/X at fill time */
+    uint32_t gen_lo;  /* low 32 bits of the generation at fill time */
+} LataSoftTlbEntry;
+
+static LataSoftTlbEntry g_softtlb[LATA_MACHINE_MAX_CPU][LATA_SOFTTLB_BUCKETS];
+static uint64_t g_softtlb_generation[LATA_MACHINE_MAX_CPU];
+
+static uint32_t softtlb_gen(uint32_t cpu)
+{
+    return (uint32_t)g_softtlb_generation[cpu];
+}
+
+static void softtlb_fill(uint32_t cpu, uint64_t va, const Arm64Translation *tr)
+{
+    uint32_t bucket = (uint32_t)((va >> 12) % LATA_SOFTTLB_BUCKETS);
+    LataSoftTlbEntry *e = &g_softtlb[cpu][bucket];
+
+    e->va_page = va & ~(UINT64_C(0xfff));
+    e->pa_page = tr->pa & ~(UINT64_C(0xfff));
+    e->perm = tr->perm;
+    e->gen_lo = softtlb_gen(cpu);
+}
+
+/* 1 when the entry covers `va` with at least `need`, 0 otherwise. */
+static int softtlb_hit(uint32_t cpu, uint64_t va, uint32_t need)
+{
+    uint32_t bucket = (uint32_t)((va >> 12) % LATA_SOFTTLB_BUCKETS);
+    const LataSoftTlbEntry *e = &g_softtlb[cpu][bucket];
+
+    if (e->gen_lo != softtlb_gen(cpu) || e->va_page != (va & ~UINT64_C(0xfff))) {
+        return 0;
+    }
+    return (e->perm & need) == need;
+}
+
+static uint64_t softtlb_pa(uint32_t cpu, uint64_t va)
+{
+    uint32_t bucket = (uint32_t)((va >> 12) % LATA_SOFTTLB_BUCKETS);
+    const LataSoftTlbEntry *e = &g_softtlb[cpu][bucket];
+
+    return e->pa_page + (va & 0xfffu);
+}
+
+/* ---- The walker's memory callback: guest RAM through the board --------- */
+
+static int walker_read_u64(void *opaque, uint64_t pa, uint64_t *value)
+{
+    LataMachine *m = (LataMachine *)opaque;
+    uint64_t off;
+
+    /* The walker's convention: 0 on success, non-zero on failure. */
+    if (m == NULL || m->sys.mem.ram == NULL || value == NULL) {
+        return -1;
+    }
+    if (pa < LATA_MACHINE_RAM_BASE) {
+        return -1;
+    }
+    off = pa - LATA_MACHINE_RAM_BASE;
+    if (off + 8u > m->sys.mem.ram_size) {
+        return -1;
+    }
+    memcpy(value, m->sys.mem.ram + off, 8); /* guest RAM is little-endian */
+    return 0;
+}
+
+static const Arm64PagingMemory g_walker_mem = {
+    .opaque = NULL, /* set to the machine at enable time */
+    .read_u64 = walker_read_u64,
+};
+
+/* ---- Translation: VA -> PA with the SoftTLB in front ------------------- */
+
+/* Maps a walk outcome onto the checked mem-ops status vocabulary. */
+static LataGuestMemStatus walk_status(Arm64WalkResult r)
+{
+    switch (r) {
+    case ARM64_WALK_OK:
+        return LATA_MEM_OK;
+    case ARM64_WALK_NOT_PRESENT:
+    case ARM64_WALK_RESERVED:
+    case ARM64_WALK_UNSUPPORTED:
+        return LATA_MEM_FAULT_TRANSLATION;
+    case ARM64_WALK_PROTECTION:
+        return LATA_MEM_FAULT_PERMISSION;
+    default:
+        return LATA_MEM_FAULT_TRANSLATION;
+    }
+}
+
+static uint32_t access_bits(size_t size, bool is_write, uint64_t vaddr)
+{
+    uint32_t a = is_write ? ARM64_ACCESS_WRITE : ARM64_ACCESS_READ;
+
+    (void)size;
+    (void)vaddr;
+    return a;
+}
+
+/*
+ * Translate one page of `vaddr` (the 4 KiB page it starts in must cover the
+ * whole [vaddr, vaddr+size) span; the caller splits cross-page accesses).
+ * Fills the SoftTLB on a miss. `pa_page_base` returns the PA of vaddr.
+ */
+static LataGuestMemStatus translate_one(LataMachine *m, CPUARMState *env,
+                                        uint32_t cpu, uint64_t vaddr,
+                                        size_t size, bool is_write,
+                                        uint64_t *pa)
+{
+    uint32_t need = is_write ? (ARM64_ACCESS_WRITE | ARM64_ACCESS_READ)
+                             : ARM64_ACCESS_READ;
+    uint64_t page_end = (vaddr & ~UINT64_C(0xfff)) + 0x1000u;
+
+    if (vaddr + size > page_end) {
+        return LATA_MEM_FAULT_ALIGNMENT; /* caller splits cross-page spans */
+    }
+    if (softtlb_hit(cpu, vaddr, need)) {
+        *pa = softtlb_pa(cpu, vaddr);
+        return LATA_MEM_OK;
+    }
+    {
+        Arm64WalkResult r;
+        Arm64Translation tr;
+        Arm64PagingMemory mem = g_walker_mem;
+
+        mem.opaque = m;
+        r = arm64_walk_ex(&mem, env->ttbr0_el1, env->ttbr1_el1, env->tcr_el1,
+                          env->sctlr_el1, vaddr, access_bits(size, is_write,
+                                                             vaddr),
+                          &tr);
+        if (r != ARM64_WALK_OK) {
+            return walk_status(r);
+        }
+        softtlb_fill(cpu, vaddr, &tr);
+        *pa = softtlb_pa(cpu, vaddr);
+        return LATA_MEM_OK;
+    }
+}
+
+/* PA -> host pointer into the machine's RAM, or NULL when outside. */
+static uint8_t *ram_ptr(LataMachine *m, uint64_t pa, size_t size)
+{
+    uint64_t off;
+
+    if (m->sys.mem.ram == NULL || pa < LATA_MACHINE_RAM_BASE) {
+        return NULL;
+    }
+    off = pa - LATA_MACHINE_RAM_BASE;
+    if (off + size > m->sys.mem.ram_size) {
+        return NULL;
+    }
+    return m->sys.mem.ram + off;
+}
+
+/*
+ * One access, MMU on. Walks every page the span touches (a cross-page span
+ * needs all of its pages mapped with the access permission).
+ */
+static LataGuestMemStatus mmu_access(LataMachine *m, CPUARMState *env,
+                                     uint32_t cpu, uint64_t vaddr, size_t size,
+                                     bool is_write, bool is_exec,
+                                     uint64_t *host_p)
+{
+    LataGuestMemStatus st;
+    uint64_t pa = 0;
+    uint64_t first_page = vaddr & ~UINT64_C(0xfff);
+    uint64_t last_byte = vaddr + (size == 0 ? 0 : size - 1);
+    uint64_t last_page = last_byte & ~UINT64_C(0xfff);
+    uint64_t page;
+
+    if (size == 0) {
+        return LATA_MEM_OK;
+    }
+    (void)is_exec;
+    for (page = first_page; page <= last_page; page += 0x1000u) {
+        /* Walk the page this chunk starts in; translate_one requires the
+         * chunk to stay inside it. */
+        uint64_t lo = vaddr < page ? page : vaddr;
+        uint64_t hi = (vaddr + size <= page + 0x1000u)
+                          ? vaddr + size
+                          : page + 0x1000u;
+
+        st = translate_one(m, env, cpu, lo, (size_t)(hi - lo), is_write, &pa);
+        if (st != LATA_MEM_OK) {
+            return st;
+        }
+    }
+    /* The access starts in `first_page`, which the loop mapped: its PA. */
+    st = translate_one(m, env, cpu, vaddr,
+                       (size_t)(LATA_MMU_MIN(vaddr + size,
+                                             first_page + 0x1000u) - vaddr),
+                       is_write, &pa);
+    if (st != LATA_MEM_OK) {
+        return st;
+    }
+    *host_p = (uint64_t)(uintptr_t)ram_ptr(m, pa, size);
+    if (*host_p == 0) {
+        return LATA_MEM_FAULT_UNMAPPED; /* mapped in the guest, not in RAM */
+    }
+    return LATA_MEM_OK;
+}
+
+/* ---- The LataGuestMemOps surface --------------------------------------- */
+
+/* MMU off: the machine's identity model — guest VA == guest PA, and the PA
+ * lands in the board's RAM array. (The DEFAULT ops' identity is the bare
+ * harness's VA==host-VA mapping, which does not hold in a hosted test.) */
+static uint8_t *identity_ptr(LataMachine *m, uint64_t va, size_t size)
+{
+    if (va < LATA_MACHINE_RAM_BASE) {
+        return NULL; /* null page and below: never mapped */
+    }
+    return ram_ptr(m, va, size);
+}
+
+static LataGuestMemStatus identity_probe(LataMachine *m, uint64_t vaddr,
+                                         size_t size, bool is_write)
+{
+    if (vaddr < UINT64_C(0x1000) || vaddr > UINT64_MAX - size) {
+        return LATA_MEM_FAULT_TRANSLATION;
+    }
+    if (identity_ptr(m, vaddr, size) == NULL) {
+        return LATA_MEM_FAULT_UNMAPPED;
+    }
+    (void)is_write;
+    return LATA_MEM_OK;
+}
+
+/* MMU on: SCTLR_EL1.M set. */
+static int mmu_on(const CPUARMState *env)
+{
+    return env != NULL && (env->sctlr_el1 & 1u) != 0;
+}
+
+static LataGuestMemStatus mmu_probe(CPUARMState *env, uint64_t vaddr,
+                                    size_t size, bool is_write, bool clean_tbi)
+{
+    LataMachine *m = g_mmu_machine;
+    uint64_t host;
+
+    if (m == NULL || !mmu_on(env)) {
+        (void)clean_tbi;
+        return identity_probe(m, vaddr, size, is_write);
+    }
+    /* clean_tBI: the checked path takes the address as-is; TBI is an
+     * instruction-bit detail the lowering applies before calling. */
+    (void)clean_tbi;
+    return mmu_access(m, env, env->hartid, vaddr, size, is_write, false,
+                      &host);
+}
+
+static LataGuestMemStatus mmu_load(CPUARMState *env, uint64_t vaddr,
+                                   size_t size, bool is_signed,
+                                   uint64_t *out_value)
+{
+    LataMachine *m = g_mmu_machine;
+    uint64_t host = 0;
+    LataGuestMemStatus st;
+    uint64_t val = 0;
+    const volatile uint8_t *p;
+
+    if (m == NULL || !mmu_on(env)) {
+        const volatile uint8_t *ip;
+
+        st = identity_probe(m, vaddr, size, false);
+        if (st != LATA_MEM_OK) {
+            return st;
+        }
+        if (out_value == NULL) {
+            return LATA_MEM_FAULT_TRANSLATION;
+        }
+        ip = (const volatile uint8_t *)(uintptr_t)identity_ptr(m, vaddr, size);
+        val = 0;
+        for (size_t i = 0; i < size && i < 8; ++i) {
+            val |= (uint64_t)ip[i] << (i * 8u);
+        }
+        if (is_signed) {
+            switch (size) {
+            case 1: val = (uint64_t)(int64_t)(int8_t)val; break;
+            case 2: val = (uint64_t)(int64_t)(int16_t)val; break;
+            case 4: val = (uint64_t)(int64_t)(int32_t)val; break;
+            default: break;
+            }
+        }
+        *out_value = val;
+        return LATA_MEM_OK;
+    }
+    st = mmu_access(m, env, env->hartid, vaddr, size, false, false, &host);
+    if (st != LATA_MEM_OK) {
+        return st;
+    }
+    p = (const volatile uint8_t *)(uintptr_t)host;
+    for (size_t i = 0; i < size && i < 8; ++i) {
+        val |= (uint64_t)p[i] << (i * 8u);
+    }
+    if (is_signed) {
+        switch (size) {
+        case 1:
+            val = (uint64_t)(int64_t)(int8_t)val;
+            break;
+        case 2:
+            val = (uint64_t)(int64_t)(int16_t)val;
+            break;
+        case 4:
+            val = (uint64_t)(int64_t)(int32_t)val;
+            break;
+        default:
+            break;
+        }
+    }
+    if (out_value != NULL) {
+        *out_value = val;
+    }
+    return LATA_MEM_OK;
+}
+
+static LataGuestMemStatus mmu_store(CPUARMState *env, uint64_t vaddr,
+                                    size_t size, uint64_t value)
+{
+    LataMachine *m = g_mmu_machine;
+    uint64_t host = 0;
+    LataGuestMemStatus st;
+    volatile uint8_t *p;
+
+    if (m == NULL || !mmu_on(env)) {
+        volatile uint8_t *ip;
+
+        st = identity_probe(m, vaddr, size, true);
+        if (st != LATA_MEM_OK) {
+            return st;
+        }
+        ip = (volatile uint8_t *)(uintptr_t)identity_ptr(m, vaddr, size);
+        for (size_t i = 0; i < size && i < 8; ++i) {
+            ip[i] = (uint8_t)(value >> (i * 8u));
+        }
+        return LATA_MEM_OK;
+    }
+    st = mmu_access(m, env, env->hartid, vaddr, size, true, false, &host);
+    if (st != LATA_MEM_OK) {
+        return st;
+    }
+    p = (volatile uint8_t *)(uintptr_t)host;
+    for (size_t i = 0; i < size && i < 8; ++i) {
+        p[i] = (uint8_t)(value >> (i * 8u));
+    }
+    return LATA_MEM_OK;
+}
+
+static LataGuestMemStatus mmu_load_bytes(CPUARMState *env, uint64_t vaddr,
+                                         void *dst, size_t size)
+{
+    LataMachine *m = g_mmu_machine;
+    uint64_t host = 0;
+    LataGuestMemStatus st;
+
+    if (m == NULL || !mmu_on(env)) {
+        const uint8_t *ip;
+
+        st = identity_probe(m, vaddr, size, false);
+        if (st != LATA_MEM_OK) {
+            return st;
+        }
+        if (dst == NULL) {
+            return LATA_MEM_FAULT_TRANSLATION;
+        }
+        ip = identity_ptr(m, vaddr, size);
+        memcpy(dst, ip, size);
+        return LATA_MEM_OK;
+    }
+    /* Walk the whole span, then copy. */
+    st = mmu_access(m, env, env->hartid, vaddr, size, false, false, &host);
+    if (st != LATA_MEM_OK) {
+        return st;
+    }
+    if (dst == NULL) {
+        return LATA_MEM_FAULT_TRANSLATION;
+    }
+    memcpy(dst, (const void *)(uintptr_t)host, size);
+    return LATA_MEM_OK;
+}
+
+static LataGuestMemStatus mmu_store_bytes(CPUARMState *env, uint64_t vaddr,
+                                          const void *src, size_t size)
+{
+    LataMachine *m = g_mmu_machine;
+    uint64_t host = 0;
+    LataGuestMemStatus st;
+
+    if (m == NULL || !mmu_on(env)) {
+        uint8_t *ip;
+
+        st = identity_probe(m, vaddr, size, true);
+        if (st != LATA_MEM_OK) {
+            return st;
+        }
+        if (src == NULL) {
+            return LATA_MEM_FAULT_TRANSLATION;
+        }
+        ip = identity_ptr(m, vaddr, size);
+        memcpy(ip, src, size);
+        return LATA_MEM_OK;
+    }
+    st = mmu_access(m, env, env->hartid, vaddr, size, true, false, &host);
+    if (st != LATA_MEM_OK) {
+        return st;
+    }
+    if (src == NULL) {
+        return LATA_MEM_FAULT_TRANSLATION;
+    }
+    memcpy((void *)(uintptr_t)host, src, size);
+    return LATA_MEM_OK;
+}
+
+const LataGuestMemOps lata_machine_guest_mem_ops = {
+    .probe = mmu_probe,
+    .load = mmu_load,
+    .store = mmu_store,
+    .direct = NULL, /* checked slow path only, for now */
+    .load_bytes = mmu_load_bytes,
+    .store_bytes = mmu_store_bytes,
+    .va_is_hpa_identity = false,
+};
+
+/* ---- Fetch: the strong guest-fetch hook walks too ---------------------- */
+
+/* Not in the bare image: the bare-metal tests own the fetch hook (identity
+ * mapping, no machine RAM model to walk through). */
+#ifndef LATA_MACHINE_NO_FETCH_HOOK
+uint32_t lata_guest_ldl(uint64_t addr)
+{
+    LataMachine *m = g_mmu_machine;
+    CPUARMState *env;
+    uint64_t host = 0;
+
+    if (m == NULL) {
+        return 0;
+    }
+    /* The translating hart is whoever the dispatcher bound last: the shared
+     * translate context's cpu_state. Fall back to the boot CPU outside a
+     * dispatch (e.g. the very first fetch). */
+    {
+        LataContext *ctx = lata_context_current();
+
+        env = (ctx != NULL && ctx->cpu_state != NULL)
+                  ? (CPUARMState *)(void *)ctx->cpu_state
+                  : &m->cpu[m->boot_cpu].env;
+    }
+    if (!mmu_on(env)) {
+        const uint8_t *ip = identity_ptr(m, addr, 4);
+
+        if (ip == NULL) {
+            return 0;
+        }
+        return (uint32_t)ip[0] | ((uint32_t)ip[1] << 8) |
+               ((uint32_t)ip[2] << 16) | ((uint32_t)ip[3] << 24);
+    }
+    if (mmu_access(m, env, env->hartid, addr, 4, false, true, &host) !=
+        LATA_MEM_OK) {
+        return 0; /* fetch fault: the dispatcher's own path reports it */
+    }
+    {
+        const uint8_t *p = (const uint8_t *)(uintptr_t)host;
+
+        return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+               ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    }
+}
+#endif /* LATA_MACHINE_NO_FETCH_HOOK */
+
+/* ---- The sysreg / TLBI API --------------------------------------------- */
+
+void lata_machine_sysreg_write(LataMachine *m, uint32_t cpu, LataSysReg reg,
+                               uint64_t value)
+{
+    CPUARMState *env;
+
+    if (m == NULL || cpu >= m->ncpu) {
+        return;
+    }
+    env = &m->cpu[cpu].env;
+    switch (reg) {
+    case LATA_SYSREG_SCTLR_EL1:
+        env->sctlr_el1 = value;
+        break;
+    case LATA_SYSREG_TCR_EL1:
+        env->tcr_el1 = value;
+        break;
+    case LATA_SYSREG_TTBR0_EL1:
+        env->ttbr0_el1 = value;
+        break;
+    case LATA_SYSREG_TTBR1_EL1:
+        env->ttbr1_el1 = value;
+        break;
+    case LATA_SYSREG_MAIR_EL1:
+        env->mair_el1 = value;
+        break;
+    default:
+        break;
+    }
+}
+
+uint64_t lata_machine_sysreg_read(LataMachine *m, uint32_t cpu, LataSysReg reg)
+{
+    if (m == NULL || cpu >= m->ncpu) {
+        return 0;
+    }
+    switch (reg) {
+    case LATA_SYSREG_SCTLR_EL1:
+        return m->cpu[cpu].env.sctlr_el1;
+    case LATA_SYSREG_TCR_EL1:
+        return m->cpu[cpu].env.tcr_el1;
+    case LATA_SYSREG_TTBR0_EL1:
+        return m->cpu[cpu].env.ttbr0_el1;
+    case LATA_SYSREG_TTBR1_EL1:
+        return m->cpu[cpu].env.ttbr1_el1;
+    case LATA_SYSREG_MAIR_EL1:
+        return m->cpu[cpu].env.mair_el1;
+    default:
+        return 0;
+    }
+}
+
+void lata_machine_tlbi(LataMachine *m, uint32_t cpu, LataTlbiOp op,
+                       uint64_t arg)
+{
+    (void)m;
+    (void)op;
+    (void)arg;
+    if (m == NULL || cpu >= LATA_MACHINE_MAX_CPU) {
+        return;
+    }
+    /* The SoftTLB is tagged by generation: bumping the counter invalidates
+     * every entry this CPU filled, whatever the operation's width. */
+    g_softtlb_generation[cpu]++;
+}
+
+void lata_machine_mmu_ops_enable(LataMachine *m)
+{
+    if (m == NULL) {
+        return;
+    }
+    g_mmu_machine = m;
+    m->mmu_ops_installed = true;
+    /* Install now (a context may already be bound) and again on every
+     * dispatch: the translate context is created lazily and rebound per
+     * hart, so dispatch_once re-applies this after each bind. */
+    lata_set_guest_mem_ops(&lata_machine_guest_mem_ops);
+}
