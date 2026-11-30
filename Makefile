@@ -1035,6 +1035,89 @@ lata-smp-run: lata-smp-image
 	@grep -a "lata-smp" build/lata_smp.log | head -12
 	@grep -qa "lata-smp: PASS" build/lata_smp.log
 
+# ---- LATA Linux: the real AArch64 Image through the SBSA machine ----------
+#
+# Local-only, never part of CI: the kernel is a distribution artifact. The
+# download is cached outside build/ (a `clean` used to mean re-fetching by
+# hand - the same lesson the LATR harness recorded). vmlinuz-virt is an EFI
+# zboot container; extract_arm64_zboot.py strips it to the plain Image the
+# machine boots directly at KERNEL_BASE.
+LATA_LINUX_CACHE ?= $(HOME)/.cache/loongemu/linux-arm64
+LATA_LINUX_URL ?= https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/aarch64/netboot
+LATA_LINUX_MIN_LEVEL ?= 1
+LATA_LINUX_TIMEOUT ?= 1800
+
+$(LATA_LINUX_CACHE)/vmlinuz-virt:
+	@mkdir -p $(LATA_LINUX_CACHE)
+	curl -fL $(LATA_LINUX_URL)/vmlinuz-virt -o $@
+	@ls -l $@
+
+$(LATA_LINUX_CACHE)/initramfs-virt:
+	@mkdir -p $(LATA_LINUX_CACHE)
+	curl -fL $(LATA_LINUX_URL)/initramfs-virt -o $@
+	@ls -l $@
+
+build/linux-arm64/Image: $(LATA_LINUX_CACHE)/vmlinuz-virt \
+                         scripts/extract_arm64_zboot.py
+	@mkdir -p build/linux-arm64
+	python3 scripts/extract_arm64_zboot.py $< $@
+	@ls -l $@
+
+build/linux-arm64/initramfs-virt: $(LATA_LINUX_CACHE)/initramfs-virt
+	@mkdir -p build/linux-arm64
+	cp $< $@
+
+lata-linux-extract: build/linux-arm64/Image build/linux-arm64/initramfs-virt
+
+build/lata_linux_blob.o: baremetal/bare/lata_linux_blob.S \
+                         build/linux-arm64/Image
+	@mkdir -p build
+	$(CLANG) $(LATA_BARE_CFLAGS) -c $< -o $@
+
+build/lata_linux_initrd_blob.o: baremetal/bare/lata_linux_initrd_blob.S \
+                                build/linux-arm64/initramfs-virt
+	@mkdir -p build
+	$(CLANG) $(LATA_BARE_CFLAGS) \
+	   -DLATA_INITRD_PATH='"build/linux-arm64/initramfs-virt"' -c $< -o $@
+
+build/bare_lata_linux.elf: baremetal/bare/lata_linux.c \
+                           build/lata_linux_blob.o \
+                           build/lata_linux_initrd_blob.o \
+                           build/lata_machine_bare.o build/lata_gic_bare.o \
+                           build/lata_mmu_bare.o build/lata_paging_bare.o \
+                           build/lata_timer_bare.o build/lata_fdt_bare.o \
+                           lata-core \
+                           build/lata_miniglib.o build/lata_libc_min.o \
+                           baremetal/bare/bare.lds
+	@mkdir -p build
+	$(CLANG) $(LATA_BARE_CFLAGS) -DLATA_MACHINE_TRACE -c $< -o build/lata_linux.o
+	$(LD_LLD) --emit-relocs -T baremetal/bare/bare.lds -e _start \
+	   build/lata_linux.o build/lata_linux_blob.o \
+	   build/lata_linux_initrd_blob.o \
+	   build/lata_machine_bare.o build/lata_gic_bare.o \
+	   build/lata_mmu_bare.o build/lata_paging_bare.o \
+	   build/lata_timer_bare.o build/lata_fdt_bare.o \
+	   build/lata_miniglib.o build/lata_libc_min.o \
+	   lata/build/liblata_core.a -o $@
+
+lata-linux-image: build/bare_lata_linux.elf
+
+# The gate is the milestone level the boot reached (1 start_kernel ... 8
+# run_init; panic is reported by name, never counted as progress). Raise
+# LATA_LINUX_MIN_LEVEL as the boot goes further, never lower it to make a
+# run pass.
+lata-linux-run: build/bare_lata_linux.elf
+	@env QEMU_BIN="$(QLVZ_REPO)" QEMU_KERNEL="build/bare_lata_linux.elf" \
+	     QEMU_LOG="build/lata_linux.log" QEMU_DONE="lata-linux: done" \
+	     QEMU_TIMEOUT=$(LATA_LINUX_TIMEOUT) CPU=max QEMU_MEM=1G \
+	     bash scripts/run_qemu_lata.sh || true
+	@level=$$(sed -n 's/.*milestone-level=\([0-9]*\).*/\1/p' build/lata_linux.log | tail -1); \
+	 level=$${level:-0}; \
+	 echo "lata-linux: milestone level $$level (minimum $(LATA_LINUX_MIN_LEVEL))"; \
+	 if [ "$$level" -lt "$(LATA_LINUX_MIN_LEVEL)" ]; then \
+	   exit 1; \
+	 fi
+
 latr-smp-image: build/bare_latr_smp.elf
 
 build/latr_smp_guest.elf: baremetal/bare/latr_smp_guest.S
