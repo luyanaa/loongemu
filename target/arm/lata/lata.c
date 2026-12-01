@@ -1808,6 +1808,22 @@ IR2_OPND alloc_gpr_dst_sp(int i)
 /* la_zero as a destination requires no writeback. */
 void store_gpr_dst(int i, IR2_OPND opnd)
 {
+    /*
+     * i == 31 is the stack pointer, homed in la_r21 (alloc_gpr_src_sp). The
+     * old `i < 31` guard silently dropped every SP writeback: pre/post-index
+     * `stp/ldp/str/ldr ..., [sp, #N]!` forms stored their data at the right
+     * address but never moved the SP home, so the kernel's frame push/pop
+     * desynced and epilogue `ldp x29,x30,[sp],#48` read the caller's frame
+     * (zeros) instead of the saved fp/lr -- the boot then returned into pc=0.
+     * x31 never reaches the regcache branch (arm_la_map[31] >= 0), so the
+     * mapped-home move below is exactly what a wback needs.
+     */
+    if (i == 31) {
+        if (opnd.val != 0 && opnd.val != la_r21) {
+            la_mov64(ir2_opnd_new(IR2_OPND_GPR, la_r21), opnd);
+        }
+        return;
+    }
     if (arm_la_map[i] < 0 && opnd.val != 0) {
         regcache_store(i, opnd);
     } else if (i >= 0 && i < 31 && arm_la_map[i] >= 0 &&

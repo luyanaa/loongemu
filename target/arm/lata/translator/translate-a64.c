@@ -2937,88 +2937,177 @@ static void lata_load_exclusive(DisasContext *s, int rt, int rt2, int rn,
     }
 
     g_assert(size <= 3);
-    if (is_pair)
+    /*
+     * The native LL below dereferences its address as a host pointer, so it is
+     * only legal on a run-time-admitted direct span (or with no MMU, where the
+     * guest PA is the host VA). The old code issued `ll.d` on the raw guest
+     * VA unconditionally: fine while the MMU is off, and a host page-invalid
+     * fault the moment the kernel enables paging -- the first `ldaxr` inside a
+     * spinlock's cmpxchg loop. Under a direct policy, admit the span and run
+     * the native LL on base+delta; a rejected span takes the provider-mediated
+     * load (no native reservation, which is exact for the single-boot vCPU the
+     * value-based monitor already assumes).
+     */
+    if (lata_guest_mem_direct_available())
     {
-        g_assert(size >= 2);
-        reg_t2 = alloc_gpr_dst(rt2);
-        if (size == 2)
+        IR2_OPND admitted = ir2_opnd_new_type(IR2_OPND_LABEL);
+        IR2_OPND done = ir2_opnd_new_type(IR2_OPND_LABEL);
+        size_t xfer = is_pair ? (size_t)8u : ((size_t)1u << size);
+        IR2_OPND delta = lata_emit_direct_span_admission(reg_n, 0, xfer,
+                                                         false, admitted);
+
+        /* Rejected span: checked path. */
+        if (is_pair)
         {
+            reg_t2 = alloc_gpr_dst(rt2);
+            lata_emit_guest_mem_load_call(s, reg_t, reg_n, 0, 8, false);
             if (s->be_data == MO_LE)
             {
-                la_ll_d(reg_t, reg_n, 0);
                 la_bstrpick_d(reg_t2, reg_t, 63, 32);
                 la_bstrpick_d(reg_t, reg_t, 31, 0);
             }
             else
             {
-                la_ll_d(reg_t2, reg_n, 0);
-                la_bstrpick_d(reg_t, reg_t2, 63, 32);
-                la_bstrpick_d(reg_t2, reg_t2, 31, 0);
+                la_bstrpick_d(reg_t2, reg_t, 31, 0);
+                la_bstrpick_d(reg_t, reg_t, 63, 32);
             }
         }
         else
         {
-            lata_unallocated_encoding(s);
-            return;
-            /* FIX ME: LL-SC粒度是针对缓存行的，连续的两个SC，前者一定会造成后者失效？ */
-            if (s->be_data == MO_LE)
+            lata_emit_guest_mem_load_call(s, reg_t, reg_n, 0, xfer, false);
+        }
+        la_b(done);
+
+        /* Admitted span: native LL on the host address. */
+        la_label(admitted);
+        {
+            IR2_OPND host = ra_alloc_itemp();
+            la_mov64(host, reg_n);
+            la_add_d(host, host, delta);
+            if (is_pair)
             {
-                la_ll_d(reg_t, reg_n, 0);
-                la_ll_d(reg_t2, reg_n, 8);
+                reg_t2 = alloc_gpr_dst(rt2);
+                if (s->be_data == MO_LE)
+                {
+                    la_ll_d(reg_t, host, 0);
+                    la_bstrpick_d(reg_t2, reg_t, 63, 32);
+                    la_bstrpick_d(reg_t, reg_t, 31, 0);
+                }
+                else
+                {
+                    la_ll_d(reg_t2, host, 0);
+                    la_bstrpick_d(reg_t, reg_t2, 63, 32);
+                    la_bstrpick_d(reg_t2, reg_t2, 31, 0);
+                }
             }
             else
             {
-                la_ll_d(reg_t2, reg_n, 0);
-                la_ll_d(reg_t, reg_n, 8);
+                IR2_OPND offset = ra_alloc_itemp();
+                switch (size)
+                {
+                case 0: /* LL granularity is 8 bytes: aligned word + shift. */
+                    la_bstrins_d(host, zero_ir2_opnd, 2, 0);
+                    la_ll_d(reg_t, host, 0);
+                    la_bstrpick_d(offset, reg_n, 2, 0);
+                    la_slli_d(offset, offset, 3);
+                    la_srl_d(reg_t, reg_t, offset);
+                    la_bstrpick_d(reg_t, reg_t, 7, 0);
+                    break;
+                case 1:
+                    la_bstrins_d(host, zero_ir2_opnd, 2, 0);
+                    la_ll_d(reg_t, host, 0);
+                    la_bstrpick_d(offset, reg_n, 2, 0);
+                    la_slli_d(offset, offset, 3);
+                    la_srl_d(reg_t, reg_t, offset);
+                    la_bstrpick_d(reg_t, reg_t, 15, 0);
+                    break;
+                case 2:
+                    la_ll_w(reg_t, host, 0);
+                    la_bstrpick_d(reg_t, reg_t, 31, 0);
+                    break;
+                case 3:
+                    la_ll_d(reg_t, host, 0);
+                    break;
+                }
+                ra_free_temp(offset);
             }
+            ra_free_temp(host);
         }
-        store_fpr_dst(rt2, reg_t2);
-        free_alloc_gpr(reg_t2);
+        ra_free_temp(delta);
+        la_label(done);
+        if (is_pair)
+        {
+            store_fpr_dst(rt2, reg_t2);
+            free_alloc_gpr(reg_t2);
+        }
     }
     else
     {
-        // if(size == 2){
-        //     la_ll_w(reg_t, reg_n, 0);
-        // }else{
-        //     la_ll_d(reg_t, reg_n, 0);
-        // }
-        /*  LL支持4字节和8字节，1字节和2字节使用普通的访存指令
-            在单线程下不会出现问题。
-            */
-        IR2_OPND aligned_mem = ra_alloc_itemp();
-        IR2_OPND offset = ra_alloc_itemp();
-        switch (size)
+        /* Status quo (no direct policy): native LL on the raw address. */
+        if (is_pair)
         {
-        case 0: // deal with the situation when memory is not aligned
-            la_bstrpick_d(offset, reg_n, 2, 0);
-            la_or(aligned_mem, reg_n, zero_ir2_opnd);
-            la_bstrins_d(aligned_mem, zero_ir2_opnd, 2, 0);
-            la_ll_d(reg_t, aligned_mem, 0);
-            la_st_d(reg_t, env_ir2_opnd, env_offset(exclusive_memdata));
-            la_slli_d(offset, offset, 3);
-            la_srl_d(reg_t, reg_t, offset);
-            la_bstrpick_d(reg_t, reg_t, 7, 0);
-            break;
-        case 1:
-            la_bstrpick_d(offset, reg_n, 2, 0);
-            la_or(aligned_mem, reg_n, zero_ir2_opnd);
-            la_bstrins_d(aligned_mem, zero_ir2_opnd, 2, 0);
-            la_ll_d(reg_t, aligned_mem, 0);
-            la_st_d(reg_t, env_ir2_opnd, env_offset(exclusive_memdata));
-            la_slli_d(offset, offset, 3);
-            la_srl_d(reg_t, reg_t, offset);
-            la_bstrpick_d(reg_t, reg_t, 15, 0);
-            break;
-        case 2:
-            la_ll_w(reg_t, reg_n, 0);
-            la_bstrpick_d(reg_t, reg_t, 31, 0);
-            break;
-        case 3:
-            la_ll_d(reg_t, reg_n, 0);
-            break;
+            g_assert(size >= 2);
+            reg_t2 = alloc_gpr_dst(rt2);
+            if (size == 2)
+            {
+                if (s->be_data == MO_LE)
+                {
+                    la_ll_d(reg_t, reg_n, 0);
+                    la_bstrpick_d(reg_t2, reg_t, 63, 32);
+                    la_bstrpick_d(reg_t, reg_t, 31, 0);
+                }
+                else
+                {
+                    la_ll_d(reg_t2, reg_n, 0);
+                    la_bstrpick_d(reg_t, reg_t2, 63, 32);
+                    la_bstrpick_d(reg_t2, reg_t2, 31, 0);
+                }
+            }
+            else
+            {
+                lata_unallocated_encoding(s);
+                return;
+            }
+            store_fpr_dst(rt2, reg_t2);
+            free_alloc_gpr(reg_t2);
         }
-        free_alloc_gpr(aligned_mem);
-        free_alloc_gpr(offset);
+        else
+        {
+            IR2_OPND aligned_mem = ra_alloc_itemp();
+            IR2_OPND offset = ra_alloc_itemp();
+            switch (size)
+            {
+            case 0: /* deal with the situation when memory is not aligned */
+                la_bstrpick_d(offset, reg_n, 2, 0);
+                la_or(aligned_mem, reg_n, zero_ir2_opnd);
+                la_bstrins_d(aligned_mem, zero_ir2_opnd, 2, 0);
+                la_ll_d(reg_t, aligned_mem, 0);
+                la_st_d(reg_t, env_ir2_opnd, env_offset(exclusive_memdata));
+                la_slli_d(offset, offset, 3);
+                la_srl_d(reg_t, reg_t, offset);
+                la_bstrpick_d(reg_t, reg_t, 7, 0);
+                break;
+            case 1:
+                la_bstrpick_d(offset, reg_n, 2, 0);
+                la_or(aligned_mem, reg_n, zero_ir2_opnd);
+                la_bstrins_d(aligned_mem, zero_ir2_opnd, 2, 0);
+                la_ll_d(reg_t, aligned_mem, 0);
+                la_st_d(reg_t, env_ir2_opnd, env_offset(exclusive_memdata));
+                la_slli_d(offset, offset, 3);
+                la_srl_d(reg_t, reg_t, offset);
+                la_bstrpick_d(reg_t, reg_t, 15, 0);
+                break;
+            case 2:
+                la_ll_w(reg_t, reg_n, 0);
+                la_bstrpick_d(reg_t, reg_t, 31, 0);
+                break;
+            case 3:
+                la_ll_d(reg_t, reg_n, 0);
+                break;
+            }
+            free_alloc_gpr(aligned_mem);
+            free_alloc_gpr(offset);
+        }
     }
 
     if (arm_la_map[rt] >= 0 && rt != 31 && clearGprHigh)
@@ -3051,114 +3140,228 @@ static void lata_store_exclusive(DisasContext *s, int rs, int rt, int rt2,
         clear_gpr_high(rt);
     }
 
-    if (is_pair)
+    /*
+     * Mirror lata_load_exclusive: the native SC dereferences its address as a
+     * host pointer, so under a direct policy it runs only on an admitted span
+     * (base + delta); a rejected span stores through the provider and reports
+     * success -- exact for the single-boot vCPU the LL/SC lowering targets.
+     * Without a direct policy the raw-address native form is the status quo.
+     */
+    if (lata_guest_mem_direct_available())
     {
-        assert(rs != rt && rs != rt2);
-        reg_t2 = alloc_gpr_src(rt2);
-        if (size == 2)
+        IR2_OPND admitted = ir2_opnd_new_type(IR2_OPND_LABEL);
+        IR2_OPND done = ir2_opnd_new_type(IR2_OPND_LABEL);
+        size_t xfer = is_pair ? (size_t)8u : ((size_t)1u << size);
+        IR2_OPND delta = lata_emit_direct_span_admission(reg_n, 0, xfer,
+                                                         true, admitted);
+
+        /* Rejected span: checked path. */
+        if (is_pair)
         {
+            reg_t2 = alloc_gpr_src(rt2);
+            IR2_OPND merged = ra_alloc_itemp();
             if (s->be_data == MO_LE)
             {
-                la_bstrpick_d(reg_s, reg_t, 31, 0);
-                la_bstrins_d(reg_s, reg_t2, 63, 32);
-                la_sc_d(reg_s, reg_n, 0);
+                la_bstrpick_d(merged, reg_t, 31, 0);
+                la_bstrins_d(merged, reg_t2, 63, 32);
             }
             else
             {
-                la_bstrpick_d(reg_s, reg_t2, 31, 0);
-                la_bstrins_d(reg_s, reg_t, 63, 32);
-                la_sc_d(reg_s, reg_n, 0);
+                la_bstrpick_d(merged, reg_t2, 31, 0);
+                la_bstrins_d(merged, reg_t, 63, 32);
             }
+            lata_emit_guest_mem_store_call(s, merged, reg_n, 0, 8);
+            la_ori(reg_s, zero_ir2_opnd, 0); /* success */
+            ra_free_temp(merged);
+            free_alloc_gpr(reg_t2);
         }
         else
         {
-            lata_unallocated_encoding(s);
-            return;
-            /* FIX ME: LL-SC粒度是针对缓存行的，连续的两个SC，前者一定会造成后者失效？ */
-            if (s->be_data == MO_LE)
+            lata_emit_guest_mem_store_call(s, reg_t, reg_n, 0, xfer);
+            la_ori(reg_s, zero_ir2_opnd, 0); /* success */
+        }
+        la_b(done);
+
+        /* Admitted span: native SC on the host address. */
+        la_label(admitted);
+        {
+            IR2_OPND host = ra_alloc_itemp();
+            la_mov64(host, reg_n);
+            la_add_d(host, host, delta);
+            if (is_pair)
             {
-                la_or(reg_s, reg_t, zero_ir2_opnd);
-                la_sc_d(reg_s, reg_n, 0);
-                la_or(reg_s, reg_t2, zero_ir2_opnd);
-                la_sc_d(reg_s, reg_n, 8);
+                reg_t2 = alloc_gpr_src(rt2);
+                if (s->be_data == MO_LE)
+                {
+                    la_bstrpick_d(reg_s, reg_t, 31, 0);
+                    la_bstrins_d(reg_s, reg_t2, 63, 32);
+                }
+                else
+                {
+                    la_bstrpick_d(reg_s, reg_t2, 31, 0);
+                    la_bstrins_d(reg_s, reg_t, 63, 32);
+                }
+                la_sc_d(reg_s, host, 0);
+                la_xori(reg_s, reg_s, 1); /* LoongArch SC sense is inverted */
+                free_alloc_gpr(reg_t2);
             }
             else
             {
-                la_or(reg_s, reg_t2, zero_ir2_opnd);
-                la_sc_d(reg_s, reg_n, 0);
-                la_or(reg_s, reg_t, zero_ir2_opnd);
-                la_sc_d(reg_s, reg_n, 8);
+                IR2_OPND offset = ra_alloc_itemp();
+                IR2_OPND aligned_mem = ra_alloc_itemp();
+                IR2_OPND mem_data = ra_alloc_itemp();
+                switch (size)
+                {
+                case 0:
+                    la_bstrpick_d(offset, host, 2, 0);
+                    la_slli_d(offset, offset, 3);
+                    la_or(aligned_mem, host, zero_ir2_opnd);
+                    la_bstrins_d(aligned_mem, zero_ir2_opnd, 2, 0);
+
+                    la_bstrpick_d(reg_s, reg_t, 7, 0);
+                    la_sll_d(reg_s, reg_s, offset);
+
+                    li_d(mem_data, 0xff);
+                    la_sll_d(offset, mem_data, offset);
+                    la_ld_d(mem_data, env_ir2_opnd,
+                            env_offset(exclusive_memdata));
+                    la_andn(mem_data, mem_data, offset);
+
+                    la_or(reg_s, reg_s, mem_data);
+
+                    la_sc_d(reg_s, aligned_mem, 0);
+                    la_xori(reg_s, reg_s, 1);
+                    break;
+                case 1:
+                    la_bstrpick_d(offset, host, 2, 0);
+                    la_slli_d(offset, offset, 3);
+                    la_or(aligned_mem, host, zero_ir2_opnd);
+                    la_bstrins_d(aligned_mem, zero_ir2_opnd, 2, 0);
+
+                    la_bstrpick_d(reg_s, reg_t, 15, 0);
+                    la_sll_d(reg_s, reg_s, offset);
+
+                    li_d(mem_data, 0xffff);
+                    la_sll_d(offset, mem_data, offset);
+                    la_ld_d(mem_data, env_ir2_opnd,
+                            env_offset(exclusive_memdata));
+                    la_andn(mem_data, mem_data, offset);
+
+                    la_or(reg_s, reg_s, mem_data);
+
+                    la_sc_d(reg_s, aligned_mem, 0);
+                    la_xori(reg_s, reg_s, 1);
+                    break;
+                case 2:
+                    la_or(reg_s, reg_t, zero_ir2_opnd);
+                    la_sc_w(reg_s, host, 0);
+                    la_xori(reg_s, reg_s, 1);
+                    break;
+                case 3:
+                    la_or(reg_s, reg_t, zero_ir2_opnd);
+                    la_sc_d(reg_s, host, 0);
+                    la_xori(reg_s, reg_s, 1);
+                    break;
+                }
+                ra_free_temp(aligned_mem);
+                ra_free_temp(offset);
+                ra_free_temp(mem_data);
             }
+            ra_free_temp(host);
         }
-        free_alloc_gpr(reg_t2);
+        ra_free_temp(delta);
+        la_label(done);
     }
     else
     {
-        assert(rs != rt);
-        /*  LL/SC支持4字节和8字节，1字节和2字节使用普通的访存指令
-            在单线程下不会出现问题。
-        */
-        IR2_OPND offset = ra_alloc_itemp();
-        IR2_OPND aligned_mem = ra_alloc_itemp();
-        IR2_OPND mem_data = ra_alloc_itemp();
-        switch (size)
+        /* Status quo (no direct policy): native SC on the raw address. */
+        if (is_pair)
         {
-        case 0:
-            /* get aligned memory*/
-            la_bstrpick_d(offset, reg_n, 2, 0);
-            la_slli_d(offset, offset, 3);
-            la_or(aligned_mem, reg_n, zero_ir2_opnd);
-            la_bstrins_d(aligned_mem, zero_ir2_opnd, 2, 0);
-
-            /*merge data*/
-            la_bstrpick_d(reg_s, reg_t, 7, 0);
-            la_sll_d(reg_s, reg_s, offset);
-
-            li_d(mem_data, 0xff);
-            la_sll_d(offset, mem_data, offset);
-            la_ld_d(mem_data, env_ir2_opnd, env_offset(exclusive_memdata));
-            la_andn(mem_data, mem_data, offset);
-
-            la_or(reg_s, reg_s, mem_data);
-
-            la_sc_d(reg_s, aligned_mem, 0);
-            la_xori(reg_s, reg_s, 1);
-            break;
-        case 1:
-            /* get aligned memory*/
-            la_bstrpick_d(offset, reg_n, 2, 0);
-            la_slli_d(offset, offset, 3);
-            la_or(aligned_mem, reg_n, zero_ir2_opnd);
-            la_bstrins_d(aligned_mem, zero_ir2_opnd, 2, 0);
-
-            /*merge data*/
-            la_bstrpick_d(reg_s, reg_t, 15, 0);
-            la_sll_d(reg_s, reg_s, offset);
-
-            li_d(mem_data, 0xffff);
-            la_sll_d(offset, mem_data, offset);
-            la_ld_d(mem_data, env_ir2_opnd, env_offset(exclusive_memdata));
-            la_andn(mem_data, mem_data, offset);
-
-            la_or(reg_s, reg_s, mem_data);
-
-            la_sc_d(reg_s, aligned_mem, 0);
-            la_xori(reg_s, reg_s, 1);
-            break;
-        case 2:
-            la_or(reg_s, reg_t, zero_ir2_opnd);
-            la_sc_w(reg_s, reg_n, 0);
-            la_xori(reg_s, reg_s, 1); /* 龙芯的SC返回值和arm相反 */
-            break;
-        case 3:
-            la_or(reg_s, reg_t, zero_ir2_opnd);
-            la_sc_d(reg_s, reg_n, 0);
-            la_xori(reg_s, reg_s, 1); /* 龙芯的SC返回值和arm相反 */
-            break;
+            assert(rs != rt && rs != rt2);
+            reg_t2 = alloc_gpr_src(rt2);
+            if (size == 2)
+            {
+                if (s->be_data == MO_LE)
+                {
+                    la_bstrpick_d(reg_s, reg_t, 31, 0);
+                    la_bstrins_d(reg_s, reg_t2, 63, 32);
+                    la_sc_d(reg_s, reg_n, 0);
+                }
+                else
+                {
+                    la_bstrpick_d(reg_s, reg_t2, 31, 0);
+                    la_bstrins_d(reg_s, reg_t, 63, 32);
+                    la_sc_d(reg_s, reg_n, 0);
+                }
+            }
+            else
+            {
+                lata_unallocated_encoding(s);
+                return;
+            }
+            free_alloc_gpr(reg_t2);
         }
-        free_alloc_gpr(aligned_mem);
-        free_alloc_gpr(offset);
-        free_alloc_gpr(mem_data);
+        else
+        {
+            assert(rs != rt);
+            IR2_OPND offset = ra_alloc_itemp();
+            IR2_OPND aligned_mem = ra_alloc_itemp();
+            IR2_OPND mem_data = ra_alloc_itemp();
+            switch (size)
+            {
+            case 0:
+                la_bstrpick_d(offset, reg_n, 2, 0);
+                la_slli_d(offset, offset, 3);
+                la_or(aligned_mem, reg_n, zero_ir2_opnd);
+                la_bstrins_d(aligned_mem, zero_ir2_opnd, 2, 0);
+
+                la_bstrpick_d(reg_s, reg_t, 7, 0);
+                la_sll_d(reg_s, reg_s, offset);
+
+                li_d(mem_data, 0xff);
+                la_sll_d(offset, mem_data, offset);
+                la_ld_d(mem_data, env_ir2_opnd, env_offset(exclusive_memdata));
+                la_andn(mem_data, mem_data, offset);
+
+                la_or(reg_s, reg_s, mem_data);
+
+                la_sc_d(reg_s, aligned_mem, 0);
+                la_xori(reg_s, reg_s, 1);
+                break;
+            case 1:
+                la_bstrpick_d(offset, reg_n, 2, 0);
+                la_slli_d(offset, offset, 3);
+                la_or(aligned_mem, reg_n, zero_ir2_opnd);
+                la_bstrins_d(aligned_mem, zero_ir2_opnd, 2, 0);
+
+                la_bstrpick_d(reg_s, reg_t, 15, 0);
+                la_sll_d(reg_s, reg_s, offset);
+
+                li_d(mem_data, 0xffff);
+                la_sll_d(offset, mem_data, offset);
+                la_ld_d(mem_data, env_ir2_opnd, env_offset(exclusive_memdata));
+                la_andn(mem_data, mem_data, offset);
+
+                la_or(reg_s, reg_s, mem_data);
+
+                la_sc_d(reg_s, aligned_mem, 0);
+                la_xori(reg_s, reg_s, 1);
+                break;
+            case 2:
+                la_or(reg_s, reg_t, zero_ir2_opnd);
+                la_sc_w(reg_s, reg_n, 0);
+                la_xori(reg_s, reg_s, 1); /* 龙芯的SC返回值和arm相反 */
+                break;
+            case 3:
+                la_or(reg_s, reg_t, zero_ir2_opnd);
+                la_sc_d(reg_s, reg_n, 0);
+                la_xori(reg_s, reg_s, 1); /* 龙芯的SC返回值和arm相反 */
+                break;
+            }
+            ra_free_temp(aligned_mem);
+            ra_free_temp(offset);
+            ra_free_temp(mem_data);
+        }
     }
 
     /*  the value of reg_s must be 0 or 1,
@@ -4815,6 +5018,20 @@ static bool lata_emit_guest_mem_load_pair(DisasContext *s, int rt0, int rt1,
  * displacement (host address = vaddr + delta) for the native accesses that
  * follow on the admitted path; the caller must free it.
  */
+/*
+ * Direct-span admission. Emits: vaddr = addr_reg + offset; a full-ABI call
+ * to the admission helper; and on return the comparison against the
+ * rejection marker branching to `admitted` when the span was admitted.
+ *
+ * Returns the DELTA opnd: the native fast path computes its host address as
+ * (addr_reg + offset) + delta. The helper ABI is fully handled here -- the
+ * itemp pool ($t0-$t5) and the computed vaddr cross the call in a fixed
+ * frame slot, and the standard prologue/epilogue preserves guest GPR homes,
+ * resident vregs and fcsr -- so the value in addr_reg is bit-exact on both
+ * sides of the call and re-deriving base+offset on the admitted path is
+ * correct. (An earlier variant returned a staged HPA computed from an extra
+ * itemp; it misfired on the Alpine boot at tbs=222569 and was reverted.)
+ */
 IR2_OPND lata_emit_direct_span_admission(IR2_OPND addr_reg, int64_t offset,
                                          size_t size, bool is_write,
                                          IR2_OPND admitted)
@@ -4826,29 +5043,47 @@ IR2_OPND lata_emit_direct_span_admission(IR2_OPND addr_reg, int64_t offset,
 
     li_d(vaddr, offset);
     la_add_d(vaddr, addr_reg, vaddr);
-    /* The admission helper clobbers the caller-saved host registers that back
-     * guest GPRs, so publish them first and restore afterwards. */
-    for (int i = 0; i <= 31; ++i) {
-        if (arm_la_map[i] > 0) {
-            la_st_d(ir2_opnd_new(IR2_OPND_GPR, arm_la_map[i]), env_ir2_opnd,
-                    env_offset_gpr(i));
-        }
-    }
+    /*
+     * The admission call runs with the full helper ABI, so it may clobber
+     * every caller-saved register -- including the itemp pool ($t0-$t5) that
+     * backs `addr_reg` whenever the base GPR is regcache-resident (x11-x18,
+     * x25-x27; the kernel uses those as address bases constantly). A fault
+     * during the Alpine boot traced exactly here: the admitted fast path
+     * consumed a $t0 that the admission helper had overwritten with one of
+     * its own SoftTLB pointers, and loaded from garbage + delta. Stage the
+     * itemps and the computed vaddr in a frame across the call, the same way
+     * lata_emit_guest_mem_probe preserves them, and let the standard helper
+     * prologue/epilogue handle GPR homes, resident vregs and fcsr.
+     */
+    la_addi_d(sp_ir2_opnd, sp_ir2_opnd, -112);
+    la_st_d(t0_ir2_opnd, sp_ir2_opnd, 0);
+    la_st_d(t1_ir2_opnd, sp_ir2_opnd, 8);
+    la_st_d(t2_ir2_opnd, sp_ir2_opnd, 16);
+    la_st_d(t3_ir2_opnd, sp_ir2_opnd, 24);
+    la_st_d(t4_ir2_opnd, sp_ir2_opnd, 32);
+    la_st_d(t5_ir2_opnd, sp_ir2_opnd, 40);
+    la_st_d(vaddr, sp_ir2_opnd, 48);
+    ra_free_temp(vaddr);
+
+    lata_gen_call_helper_prologue(tcg_ctx);
     la_mov64(a0_ir2_opnd, env_ir2_opnd);
-    la_mov64(a1_ir2_opnd, vaddr);
+    la_ld_d(a1_ir2_opnd, sp_ir2_opnd, 48);
     li_d(a2_ir2_opnd, (int64_t)size);
     li_d(a3_ir2_opnd, is_write ? 1 : 0);
     li_d(a4_ir2_opnd, (int64_t)lata_guest_mem_direct_epoch());
     li_d(t0_ir2_opnd, (int64_t)(uintptr_t)lata_guest_mem_direct_admit_delta);
     la_jirl(ra_ir2_opnd, t0_ir2_opnd, 0);
+    lata_gen_call_helper_epilogue(tcg_ctx);
+    /* Restore the itemps first, then reload the staged vaddr into its own
+     * (still-allocated) opnd, then pop. */
+    la_ld_d(t0_ir2_opnd, sp_ir2_opnd, 0);
+    la_ld_d(t1_ir2_opnd, sp_ir2_opnd, 8);
+    la_ld_d(t2_ir2_opnd, sp_ir2_opnd, 16);
+    la_ld_d(t3_ir2_opnd, sp_ir2_opnd, 24);
+    la_ld_d(t4_ir2_opnd, sp_ir2_opnd, 32);
+    la_ld_d(t5_ir2_opnd, sp_ir2_opnd, 40);
+    la_addi_d(sp_ir2_opnd, sp_ir2_opnd, 112);
     la_mov64(delta, a0_ir2_opnd);
-    for (int i = 0; i <= 31; ++i) {
-        if (arm_la_map[i] > 0) {
-            la_ld_d(ir2_opnd_new(IR2_OPND_GPR, arm_la_map[i]), env_ir2_opnd,
-                    env_offset_gpr(i));
-        }
-    }
-    ra_free_temp(vaddr);
     /* Admitted iff delta != the rejection marker. */
     li_d(tmp, (int64_t)LATA_DIRECT_SPAN_REJECTED_DELTA);
     la_xor(tmp, delta, tmp);
@@ -5140,7 +5375,9 @@ static void assist_trans_STR_i(DisasContext *s, IR2_OPND *reg_t, IR2_OPND *reg_n
 }
 
 /*
- * LDTR / STTR: the unprivileged forms. No writeback, unsigned imm9 offset,
+ * LDTR / STTR: the unprivileged forms. No writeback, signed imm9 offset
+ * (the decoder's sextract32 has already sign-extended a->imm; masking it
+ * back to 9 bits would turn a negative offset such as -8 into +504),
  * the access is performed with the EL0 view of the mapping (UAO restores
  * the privileged view; PAN does not apply). Always the checked provider
  * path: a direct span's proof is against the privileged view, and the
@@ -5149,7 +5386,7 @@ static void assist_trans_STR_i(DisasContext *s, IR2_OPND *reg_t, IR2_OPND *reg_n
 static bool trans_STTR(DisasContext *s)
 {
     arg_ldst_imm *a = &(s->arg.f_ldst_imm);
-    uint64_t offset = (uint64_t)a->imm & 0x1ffu; /* unsigned imm9 */
+    int64_t offset = a->imm; /* signed imm9 */
     uint64_t sz = a->sz;
 
     IR2_OPND reg_n = alloc_gpr_src_sp(a->rn);
@@ -5172,7 +5409,7 @@ static bool trans_STTR(DisasContext *s)
 static bool trans_LDTR(DisasContext *s)
 {
     arg_ldst_imm *a = &(s->arg.f_ldst_imm);
-    uint64_t offset = (uint64_t)a->imm & 0x1ffu; /* unsigned imm9 */
+    int64_t offset = a->imm; /* signed imm9 */
     uint64_t sz = a->sz;
     bool sign = a->sign != 0;
 
@@ -21293,6 +21530,12 @@ static bool (*translate_functions[])(DisasContext *) = {
 static void aarch64_tr_init_disas_context(DisasContext *dc,
                                           CPUState *cpu)
 {
+    /* The latx compat cpu.h (reachable through the qemu/osdep.h include
+     * chain) defines env_archcpu as the x86 cast; this TU's CPUARMState
+     * embeds arm_cpu directly. Restore the ARM definition at the use site
+     * so the macro cannot depend on include order. */
+#undef env_archcpu
+#define env_archcpu(env) (&(env)->arm_cpu)
     CPUARMState *env = cpu->env_ptr;
     ARMCPU *arm_cpu = env_archcpu(env);
     CPUARMTBFlags tb_flags = arm_tbflags_from_tb(dc->base->tb);
