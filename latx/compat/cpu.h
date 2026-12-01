@@ -1110,8 +1110,7 @@ static inline MemTxAttrs cpu_get_mem_attrs(CPUArchState *env)
 struct X86CPU { CPUX86State env; void *apic_state; uint64_t ucode_rev; };
 typedef struct X86CPU X86CPU;
 #define X86_CPU(cpu) ((X86CPU *)(cpu))
-/* env_archcpu: the bare build's CPUARMState embeds arm_cpu directly. */
-#define env_archcpu(env) (&(env)->arm_cpu)
+#define env_archcpu(env) ((X86CPU *)(env))
 #define CPU(cs) ((CPUState *)(cs))
 #define CPU_NEXT(cs) ((CPUState *)0)
 typedef struct CPUState {
