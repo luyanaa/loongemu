@@ -624,6 +624,22 @@ void kmain(void)
                 latx_bare_uart_puts("lata-linux: STALL state pc=");
                 puthex(e->pc);
                 latx_bare_uart_puts("\n");
+                /* The guest-PC ring: how the boot walked into the stall.
+                 * The same trace the host-fault post-mortem prints. */
+                {
+                    extern uint64_t lata_pc_trace[64];
+                    extern unsigned lata_pc_trace_idx;
+
+                    latx_bare_uart_puts("  pc_trace:");
+                    for (int i = 32; i > 0; i--) {
+                        unsigned tidx =
+                            (unsigned)(lata_pc_trace_idx - (unsigned)i);
+
+                        latx_bare_uart_puts(" ");
+                        puthex(lata_pc_trace[tidx & 63u]);
+                    }
+                    latx_bare_uart_puts("\n");
+                }
                 for (unsigned i = 0; i < 8; i++) {
                     latx_bare_uart_puts("  ");
                     latx_bare_uart_puts(names[i]);
