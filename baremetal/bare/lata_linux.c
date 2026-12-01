@@ -438,7 +438,7 @@ void kmain(void)
         return;
     }
     lata_machine_set_bootargs(
-        &machine, "console=ttyAMA0 earlycon=pl11,mmio32,0x1c090000 "
+        &machine, "console=ttyAMA0 earlycon=pl011,mmio32,0x1c090000 "
                   "keep_bootcon panic=-1");
     if (!lata_machine_build_dtb(&machine)) {
         latx_bare_uart_puts("lata-linux: FAIL dtb\n");

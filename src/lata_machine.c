@@ -1076,7 +1076,7 @@ int lata_machine_build_dtb(LataMachine *m)
     lata_fdt_prop_str(&fdt, "bootargs",
                       m->bootargs[0] != '\0'
                           ? m->bootargs
-                          : "console=ttyAMA0 earlycon=pl11,mmio32,0x1c090000");
+                          : "console=ttyAMA0 earlycon=pl011,mmio32,0x1c090000");
     if (m->initrd_loaded) {
         /* #address-cells/#size-cells = 2: u64 values as big-endian cell
          * pairs (the FDT is big-endian; the initrd itself sits at the fixed
