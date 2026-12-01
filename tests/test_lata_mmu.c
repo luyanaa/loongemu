@@ -54,9 +54,11 @@ static int failures;
         }                                                                    \
     } while (0)
 
-/* Page-table geometry (4 KiB granule, 48-bit VA, T0SZ=16, 4 levels). */
+/* Page-table geometry (4 KiB granule, 48-bit VA, T0SZ=T1SZ=16, 4 levels).
+ * T1SZ=0 is not a legal 48-bit configuration; the walker rejects it. */
 #define T0SZ 16u
-#define TCR_CONFIG ((uint64_t)(T0SZ)) /* TG0=4K (00), T1SZ=0 */
+#define TCR_CONFIG (UINT64_C(16) | (UINT64_C(16) << 16) | \
+                    (UINT64_C(2) << 30)) /* TG0=TG1=4K, T0SZ=T1SZ=16 */
 
 /* Descriptor attribute bits (the walker's expectations, MAIR-normal). */
 #define PTE_TYPE_PAGE UINT64_C(0x3)    /* valid + page (walker leaf form) */
@@ -166,9 +168,64 @@ static void map_page_16k(LataMachine *m, uint64_t l1, uint64_t va, uint64_t pa,
     }
 }
 
+/* Build a 2 MiB block mapping at level 2: va -> pa (block descriptors are
+ * how the kernel maps its image and the linear map during early boot). */
+static int test_walker_read_u64(void *opaque, uint64_t pa, uint64_t *value)
+{
+    LataMachine *m = opaque;
+    uint64_t off;
+
+    if (m == NULL || m->sys.mem.ram == NULL || pa < LATA_MACHINE_RAM_BASE) {
+        return -1;
+    }
+    off = pa - LATA_MACHINE_RAM_BASE;
+    if (off + 8u > m->sys.mem.ram_size) {
+        return -1;
+    }
+    memcpy(value, m->sys.mem.ram + off, 8);
+    return 0;
+}
+
+static void map_block(LataMachine *m, uint64_t l0, uint64_t va, uint64_t pa,
+                      uint32_t block_bits)
+{
+    uint8_t *ram = m->sys.mem.ram;
+    uint64_t idx0 = (va >> 39) & 0x1ffu;
+    uint64_t idx1 = (va >> 30) & 0x1ffu;
+    uint64_t idx2 = (va >> 21) & 0x1ffu;
+    uint64_t desc;
+    uint64_t tables[3];
+    int level;
+
+    (void)block_bits; /* fixed at 2 MiB (level-2 block) for this test */
+    tables[0] = l0;
+    for (level = 0; level < 2; level++) {
+        uint64_t off = (tables[level] - LATA_MACHINE_RAM_BASE) +
+                       8u * (level == 0 ? idx0 : idx1);
+        uint64_t d;
+
+        memcpy(&d, ram + off, 8);
+        if ((d & PTE_VALID) == 0) {
+            uint64_t next = LATA_MACHINE_RAM_BASE + pt_bump;
+
+            pt_bump += 0x1000u;
+            d = next | PTE_VALID | PTE_TABLE;
+            memcpy(ram + off, &d, 8);
+        }
+        tables[level + 1] = d & UINT64_C(0x000ffffffffff000);
+    }
+    desc = pa | PTE_VALID | PTE_AF | PTE_SH_INNER | PTE_ATTR_NORM | PTE_AP_RW;
+    {
+        uint64_t off = (tables[2] - LATA_MACHINE_RAM_BASE) + 8u * idx2;
+
+        memcpy(ram + off, &desc, 8);
+    }
+}
+
 int main(void)
 {
     static uint8_t ram[4u << 20];
+    setvbuf(stdout, NULL, _IONBF, 0); /* survive crashes in the middle */
     LataMachine machine;
     LataMachine *m = &machine;
     CPUARMState *env;
@@ -273,6 +330,36 @@ int main(void)
         CHECK(lata_guest_mem_probe(env, UINT64_C(0x40050000), 4,
                                    false, false) == LATA_MEM_FAULT_UNMAPPED,
               "a mapped-but-not-RAM PA reports unmapped");
+    }
+
+    /* ---- Device space: a mapped PA in the machine's MMIO window ---- */
+    {
+        /* Map a VA onto the UART's DR register: the checked path routes
+         * the access to the machine's MMIO handler (the walk succeeds,
+         * the PA lands outside RAM, the handler owns the effect). */
+        uint64_t uart_va = UINT64_C(0x40060000);
+
+        map_page(m, l0, uart_va, LATA_MACHINE_UART_BASE, false, false);
+        lata_machine_tlbi(m, 0, LATA_TLBI_VMALLE1, 0);
+        CHECK(lata_guest_mem_probe(env, uart_va, 4, false, false) ==
+                  LATA_MEM_OK,
+              "a device-window VA probes OK");
+        CHECK(lata_guest_mem_probe(env, uart_va, 4, true, false) ==
+                  LATA_MEM_OK,
+              "a device-window store probe is fine too");
+        CHECK(lata_guest_mem_load(env, uart_va, 4, false, &val) ==
+                  LATA_MEM_OK,
+              "a device load serves through the MMIO handler");
+        CHECK(val == 0, "a DR load reads zero (no input)");
+        CHECK(lata_guest_mem_store(env, uart_va, 4,
+                                   UINT64_C(0x5a)) == LATA_MEM_OK,
+              "a device store routes through the MMIO handler");
+        CHECK(machine.uart_bytes == 1, "the UART saw exactly one byte");
+        CHECK(lata_guest_mem_load(env, uart_va, 4, false, &val) ==
+                  LATA_MEM_OK,
+              "the DR load reads back zero (no input)");
+        CHECK(machine.uart_bytes == 1,
+              "the load did not disturb the UART");
     }
 
     /* ---- Cross-page span ---------------------------------------------- */
@@ -528,6 +615,65 @@ int main(void)
         CHECK(lata_guest_mem_direct_admit_delta(env, user_va, 8, false, e0) !=
                   LATA_DIRECT_SPAN_REJECTED_DELTA,
               "PAN clear re-admits the span");
+
+        /* A KASLR-shaped span: a 2 MiB block mapping whose PA sits 2 MiB
+         * BELOW the VA's block base (the kernel image mapped at a shifted
+         * VA). The delta must be the signed offset, and the native host
+         * address must land on the PA - the linux boot died on exactly
+         * this shape when the applied delta had the wrong sign. */
+        {
+            const uint64_t blk_va = UINT64_C(0xffff800081600000);
+            /* va - 0x1400000: a 2 MiB-aligned PA inside the 4 MiB ram, at a
+             * negative VA->PA offset (the KASLR shape). */
+            const uint64_t blk_pa = UINT64_C(0x80200000);
+            const uint64_t l0_hi = pa_of(m, 0x350000); /* TTBR1 root */
+
+            map_block(m, l0_hi, blk_va, blk_pa, 21);
+            lata_machine_sysreg_write(m, 0, LATA_SYSREG_TTBR1_EL1, l0_hi);
+            lata_machine_tlbi(m, 0, LATA_TLBI_VMALLE1, 0);
+            {
+                Arm64WalkResult wr;
+                Arm64Translation trw;
+                Arm64PagingMemory wm;
+
+                wm.opaque = m;
+                wm.read_u64 = test_walker_read_u64;
+                wr = arm64_walk_ex(&wm, env->ttbr0_el1, env->ttbr1_el1,
+                                   env->tcr_el1, env->sctlr_el1,
+                                   blk_va + 0x123000, ARM64_ACCESS_READ,
+                                   &trw);
+                printf("LATA-MMU: debug walk r=%d pa=%#lx level=%u "
+                       "bits=%u ttbr1=%#lx tcr=%#lx\n",
+                       (int)wr, (unsigned long)trw.pa, trw.level,
+                       trw.page_bits, (unsigned long)env->ttbr1_el1,
+                       (unsigned long)env->tcr_el1);
+            }
+            CHECK(lata_guest_mem_probe(env, blk_va + 0x123000, 8, false,
+                                       false) == LATA_MEM_OK,
+                  "the 2 MiB block page warms");
+            e0 = policy->epoch(env);
+            delta = lata_guest_mem_direct_admit_delta(env, blk_va + 0x123000,
+                                                      8, false, e0);
+            CHECK(delta != LATA_DIRECT_SPAN_REJECTED_DELTA,
+                  "a shifted 2 MiB block span is admitted");
+            {
+                uint64_t host =
+                    (blk_va + 0x123000) + (uint64_t)delta;
+                uint8_t *hp = (uint8_t *)(uintptr_t)host;
+
+                /* The native address is a HOST pointer into the ram
+                 * array, not the guest PA: it must land at the block's
+                 * offset. */
+                CHECK(host - (uintptr_t)ram ==
+                          (blk_pa - LATA_MACHINE_RAM_BASE) + 0x123000,
+                      "the shifted block delta maps onto the true PA");
+                hp[0] = 0x5c;
+                hp[1] = 0x5d;
+                CHECK(ram[0x200000 + 0x123000] == 0x5c &&
+                          ram[0x200000 + 0x123001] == 0x5d,
+                      "the direct write lands at the true PA");
+            }
+        }
 
         /* A cold page (TLBI, no refill): rejected, not guessed. */
         lata_machine_tlbi(m, 0, LATA_TLBI_VMALLE1, 0);

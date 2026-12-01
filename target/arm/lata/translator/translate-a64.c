@@ -2151,6 +2151,11 @@ static void lata_helper_set_sysReg(DisasContext *ctx, uint32_t key, int rt, void
 
     lata_gen_call_helper_epilogue(tcg_ctx);
     free_alloc_gpr(temp);
+    /* ri_isnull is a second itemp: leaving it allocated drains the six-slot
+     * temp pool across a TB (each MSR through the helper path leaked one
+     * until the pool ran dry mid-kernel-boot). get_sysReg pairs its free;
+     * this one must too. */
+    free_alloc_gpr(ri_isnull);
     return;
 }
 
@@ -3513,18 +3518,15 @@ static bool trans_LD_lit(DisasContext *s)
     switch (memop)
     {
     case MO_64:
-        // ld_d只能处理si12
-        la_lu12i_w(reg_d, addr >> 12);
-        if (addr & 0x800)
-        {
-            la_ori(reg_d, reg_d, addr & 0xfff);
-            la_ld_d(reg_d, reg_d, 0);
-        }
-        else
-        {
-            la_ld_d(reg_d, reg_d, addr & 0x7ff);
-        }
-
+        /*
+         * Materialise the literal address with li_d, NOT with a bare
+         * lu12i.w: lu12i.w sign-extends its 20-bit field, and a kernel-Image
+         * address with bit31 set (0x814a44c0) became 0xffffffff_814a44c0 -
+         * the raw host load then took an outer Address Error and, with no
+         * host vector, parked the whole VMM at PC 0.
+         */
+        li_d(reg_d, (int64_t)addr);
+        la_ld_d(reg_d, reg_d, 0);
         break;
     default:
         lata_unallocated_encoding(s);
@@ -3594,7 +3596,12 @@ static bool trans_STP(DisasContext *s)
     if (!lata_guest_mem_inline_host_access_ok() ||
         lata_guest_mem_direct_available())
     {
-        int64_t disp = (!a->w || a->p) ? (int64_t)offset : 0;
+        /* Post-index accesses land on [base] / [base+dbytes] and the offset only
+ * feeds the writeback; the signed-offset and pre-index forms add it to every
+ * access. The old expression had the two wback forms exactly inverted (post
+ * read base+off, pre read base) - the kernel's rela loop is post-index and
+ * consumed every entry one slot ahead. */
+        int64_t disp = a->p ? 0 : (int64_t)offset;
 
         if (lata_guest_mem_direct_available())
         {
@@ -3723,7 +3730,12 @@ static bool trans_LDP(DisasContext *s)
     if (!lata_guest_mem_inline_host_access_ok() ||
         lata_guest_mem_direct_available())
     {
-        int64_t disp = (!a->w || a->p) ? (int64_t)offset : 0;
+        /* Post-index accesses land on [base] / [base+dbytes] and the offset only
+ * feeds the writeback; the signed-offset and pre-index forms add it to every
+ * access. The old expression had the two wback forms exactly inverted (post
+ * read base+off, pre read base) - the kernel's rela loop is post-index and
+ * consumed every entry one slot ahead. */
+        int64_t disp = a->p ? 0 : (int64_t)offset;
 
         if (lata_guest_mem_direct_available())
         {
@@ -3910,7 +3922,12 @@ static bool trans_STP_v(DisasContext *s)
     if (!lata_guest_mem_inline_host_access_ok() ||
         lata_guest_mem_direct_available())
     {
-        int64_t disp = (!a->w || a->p) ? (int64_t)offset : 0;
+        /* Post-index accesses land on [base] / [base+dbytes] and the offset only
+ * feeds the writeback; the signed-offset and pre-index forms add it to every
+ * access. The old expression had the two wback forms exactly inverted (post
+ * read base+off, pre read base) - the kernel's rela loop is post-index and
+ * consumed every entry one slot ahead. */
+        int64_t disp = a->p ? 0 : (int64_t)offset;
         bool admitted_path = false;
 
         if (lata_guest_mem_direct_available())
@@ -4074,7 +4091,12 @@ static bool trans_LDP_v(DisasContext *s)
     if (!lata_guest_mem_inline_host_access_ok() ||
         lata_guest_mem_direct_available())
     {
-        int64_t disp = (!a->w || a->p) ? (int64_t)offset : 0;
+        /* Post-index accesses land on [base] / [base+dbytes] and the offset only
+ * feeds the writeback; the signed-offset and pre-index forms add it to every
+ * access. The old expression had the two wback forms exactly inverted (post
+ * read base+off, pre read base) - the kernel's rela loop is post-index and
+ * consumed every entry one slot ahead. */
+        int64_t disp = a->p ? 0 : (int64_t)offset;
 
         bool admitted_path = false;
 
@@ -4360,6 +4382,70 @@ static bool lata_emit_guest_mem_store_call(DisasContext *s, IR2_OPND value,
     return true;
 }
 
+/*
+ * Register-offset LDR/STR (LDR <Xt>, [<Xn>, <Xm>{, lsl #n}]): the effective
+ * address is computed from two guest registers at run time, so the identity
+ * fast path can never prove it. They always take the checked helper path: the
+ * provider (guest MMU when enabled, identity policy otherwise) resolves the
+ * address, and a failure publishes a synchronous Data Abort. The raw
+ * `la_ldx_d(reg_t, reg_n, reg_m)` emission here executed the guest address as
+ * a host address, which is what killed the kernel's early relocation loop on
+ * its first kernel-VA store (outer Address Error, no host vector).
+ */
+static bool lata_emit_guest_mem_load_call_reg(DisasContext *s, IR2_OPND dst,
+                                              IR2_OPND base, IR2_OPND off,
+                                              size_t size, bool is_signed)
+{
+    IR2_OPND vaddr = ra_alloc_itemp();
+    IR2_OPND ok_lbl = ir2_opnd_new_type(IR2_OPND_LABEL);
+
+    la_add_d(vaddr, base, off);
+    lata_emit_mem_call_prologue(vaddr, vaddr, false);
+    ra_free_temp(vaddr);
+
+    lata_gen_call_helper_prologue(tcg_ctx);
+    la_mov64(a0_ir2_opnd, env_ir2_opnd);
+    la_ld_d(a1_ir2_opnd, sp_ir2_opnd, 48);
+    li_d(a2_ir2_opnd, (int64_t)size);
+    li_d(a3_ir2_opnd, is_signed ? 1 : 0);
+    la_addi_d(a4_ir2_opnd, sp_ir2_opnd, 56);
+    li_d(t0_ir2_opnd, (uint64_t)lata_guest_mem_load);
+    la_jirl(ra_ir2_opnd, t0_ir2_opnd, 0);
+    la_beqz(a0_ir2_opnd, ok_lbl);
+    lata_emit_mem_call_fault(s, a0_ir2_opnd, false);
+    la_label(ok_lbl);
+    lata_gen_call_helper_epilogue(tcg_ctx);
+    la_ld_d(dst, sp_ir2_opnd, 56);
+    lata_emit_mem_call_epilogue();
+    return true;
+}
+
+static bool lata_emit_guest_mem_store_call_reg(DisasContext *s, IR2_OPND value,
+                                               IR2_OPND base, IR2_OPND off,
+                                               size_t size)
+{
+    IR2_OPND vaddr = ra_alloc_itemp();
+    IR2_OPND ok_lbl = ir2_opnd_new_type(IR2_OPND_LABEL);
+
+    la_add_d(vaddr, base, off);
+    lata_emit_mem_call_prologue(vaddr, value, true);
+    ra_free_temp(vaddr);
+
+    lata_gen_call_helper_prologue(tcg_ctx);
+    la_mov64(a0_ir2_opnd, env_ir2_opnd);
+    la_ld_d(a1_ir2_opnd, sp_ir2_opnd, 48);
+    li_d(a2_ir2_opnd, (int64_t)size);
+    la_ld_d(a3_ir2_opnd, sp_ir2_opnd, 56);
+    li_d(t0_ir2_opnd, (uint64_t)lata_guest_mem_store);
+    la_jirl(ra_ir2_opnd, t0_ir2_opnd, 0);
+    la_beqz(a0_ir2_opnd, ok_lbl);
+    lata_emit_mem_call_fault(s, a0_ir2_opnd, true);
+    la_label(ok_lbl);
+    lata_gen_call_helper_epilogue(tcg_ctx);
+    lata_emit_mem_call_epilogue();
+    return true;
+}
+
 /* The LDTR/STTR forms: always the checked provider path (a direct span's
  * proof is against the privileged view), via the provider's unpriv ops. */
 static bool lata_emit_guest_mem_load_unpriv_call(DisasContext *s, IR2_OPND dst,
@@ -4496,6 +4582,122 @@ static bool lata_emit_guest_mem_store_bulk(DisasContext *s, IR2_OPND src_vec,
 
     li_d(vaddr, offset);
     la_add_d(vaddr, addr_reg, vaddr);
+    lata_emit_mem_call_prologue(vaddr, vaddr, false);
+    ra_free_temp(vaddr);
+
+    IR2_OPND lo = ra_alloc_itemp();
+    IR2_OPND hi = ra_alloc_itemp();
+    la_vpickve2gr_d(lo, src_vec, 0);
+    la_vpickve2gr_d(hi, src_vec, 1);
+    la_st_d(lo, sp_ir2_opnd, LATA_MEM_CALL_DATA);
+    la_st_d(hi, sp_ir2_opnd, LATA_MEM_CALL_DATA + 8);
+    ra_free_temp(lo);
+    ra_free_temp(hi);
+
+    lata_gen_call_helper_prologue(tcg_ctx);
+    la_mov64(a0_ir2_opnd, env_ir2_opnd);
+    la_ld_d(a1_ir2_opnd, sp_ir2_opnd, 48);
+    la_addi_d(a2_ir2_opnd, sp_ir2_opnd, LATA_MEM_CALL_DATA);
+    li_d(a3_ir2_opnd, (int64_t)size);
+    if (ops != NULL && ops->store_bytes != NULL) {
+        li_d(t0_ir2_opnd, (uint64_t)ops->store_bytes);
+        la_jirl(ra_ir2_opnd, t0_ir2_opnd, 0);
+        la_beqz(a0_ir2_opnd, ok_lbl);
+        lata_emit_mem_call_fault(s, a0_ir2_opnd, true);
+    } else {
+        for (size_t off = 0; off < size; off += 8) {
+            la_mov64(a0_ir2_opnd, env_ir2_opnd);
+            la_ld_d(a1_ir2_opnd, sp_ir2_opnd, 48);
+            if (off != 0) {
+                li_d(t1_ir2_opnd, (int64_t)off);
+                la_add_d(a1_ir2_opnd, a1_ir2_opnd, t1_ir2_opnd);
+            }
+            li_d(a2_ir2_opnd, 8);
+            la_ld_d(a3_ir2_opnd, sp_ir2_opnd,
+                    (int)(LATA_MEM_CALL_DATA + off));
+            li_d(t0_ir2_opnd, (uint64_t)lata_guest_mem_store);
+            la_jirl(ra_ir2_opnd, t0_ir2_opnd, 0);
+            la_beqz(a0_ir2_opnd, ok_lbl);
+            lata_emit_mem_call_fault(s, a0_ir2_opnd, true);
+            la_label(ok_lbl);
+            ok_lbl = ir2_opnd_new_type(IR2_OPND_LABEL);
+        }
+    }
+    la_label(ok_lbl);
+    lata_gen_call_helper_epilogue(tcg_ctx);
+    lata_emit_mem_call_epilogue();
+    return true;
+}
+
+/* Register-offset variants of the bulk (SIMD) accesses: same checked helper
+ * path, with the effective address computed from a second guest register. */
+static bool lata_emit_guest_mem_load_bulk_reg(DisasContext *s,
+                                              IR2_OPND dst_vec,
+                                              IR2_OPND addr_reg,
+                                              IR2_OPND off_reg, size_t size)
+{
+    IR2_OPND vaddr = ra_alloc_itemp();
+    IR2_OPND lo = ra_alloc_itemp();
+    IR2_OPND hi = ra_alloc_itemp();
+    IR2_OPND ok_lbl = ir2_opnd_new_type(IR2_OPND_LABEL);
+    const LataGuestMemOps *ops = lata_get_guest_mem_ops();
+
+    la_add_d(vaddr, addr_reg, off_reg);
+    lata_emit_mem_call_prologue(vaddr, vaddr, false);
+    ra_free_temp(vaddr);
+
+    lata_gen_call_helper_prologue(tcg_ctx);
+    la_mov64(a0_ir2_opnd, env_ir2_opnd);
+    la_ld_d(a1_ir2_opnd, sp_ir2_opnd, 48);
+    la_addi_d(a2_ir2_opnd, sp_ir2_opnd, LATA_MEM_CALL_DATA);
+    li_d(a3_ir2_opnd, (int64_t)size);
+    if (ops != NULL && ops->load_bytes != NULL) {
+        li_d(t0_ir2_opnd, (uint64_t)ops->load_bytes);
+        la_jirl(ra_ir2_opnd, t0_ir2_opnd, 0);
+        la_beqz(a0_ir2_opnd, ok_lbl);
+        lata_emit_mem_call_fault(s, a0_ir2_opnd, false);
+    } else {
+        for (size_t off = 0; off < size; off += 8) {
+            la_mov64(a0_ir2_opnd, env_ir2_opnd);
+            la_ld_d(a1_ir2_opnd, sp_ir2_opnd, 48);
+            if (off != 0) {
+                li_d(t1_ir2_opnd, (int64_t)off);
+                la_add_d(a1_ir2_opnd, a1_ir2_opnd, t1_ir2_opnd);
+            }
+            li_d(a2_ir2_opnd, 8);
+            li_d(a3_ir2_opnd, 0);
+            la_addi_d(a4_ir2_opnd, sp_ir2_opnd,
+                      (int)(LATA_MEM_CALL_DATA + off));
+            li_d(t0_ir2_opnd, (uint64_t)lata_guest_mem_load);
+            la_jirl(ra_ir2_opnd, t0_ir2_opnd, 0);
+            la_beqz(a0_ir2_opnd, ok_lbl);
+            lata_emit_mem_call_fault(s, a0_ir2_opnd, false);
+            la_label(ok_lbl);
+            ok_lbl = ir2_opnd_new_type(IR2_OPND_LABEL);
+        }
+    }
+    la_label(ok_lbl);
+    lata_gen_call_helper_epilogue(tcg_ctx);
+    la_ld_d(lo, sp_ir2_opnd, LATA_MEM_CALL_DATA);
+    la_ld_d(hi, sp_ir2_opnd, LATA_MEM_CALL_DATA + 8);
+    la_vinsgr2vr_d(dst_vec, lo, 0);
+    la_vinsgr2vr_d(dst_vec, hi, 1);
+    ra_free_temp(lo);
+    ra_free_temp(hi);
+    lata_emit_mem_call_epilogue();
+    return true;
+}
+
+static bool lata_emit_guest_mem_store_bulk_reg(DisasContext *s,
+                                               IR2_OPND src_vec,
+                                               IR2_OPND addr_reg,
+                                               IR2_OPND off_reg, size_t size)
+{
+    IR2_OPND vaddr = ra_alloc_itemp();
+    IR2_OPND ok_lbl = ir2_opnd_new_type(IR2_OPND_LABEL);
+    const LataGuestMemOps *ops = lata_get_guest_mem_ops();
+
+    la_add_d(vaddr, addr_reg, off_reg);
     lata_emit_mem_call_prologue(vaddr, vaddr, false);
     ra_free_temp(vaddr);
 
@@ -5534,49 +5736,9 @@ static bool trans_LDR(DisasContext *s)
         }
     }
 
-    /* LDR(register), */
-    if (extsize == 3 && !shift)
-    {
-        switch (a->sz)
-        {
-        case 0:
-            if (a->sign)
-            { // LDRSB
-                la_ldx_b(reg_t, reg_n, reg_m);
-            }
-            else
-            { // LDRB
-                la_ldx_bu(reg_t, reg_n, reg_m);
-            }
-            break;
-        case 1:
-            if (a->sign)
-            { // LDRSH
-                la_ldx_h(reg_t, reg_n, reg_m);
-            }
-            else
-            { // LDRH
-                la_ldx_hu(reg_t, reg_n, reg_m);
-            }
-            break;
-        case 2:
-            if (a->sign)
-            { // LDRSW
-                la_ldx_w(reg_t, reg_n, reg_m);
-            }
-            else
-            { // LDR
-                la_ldx_wu(reg_t, reg_n, reg_m);
-            }
-            break;
-        case 3: // LDR
-            la_ldx_d(reg_t, reg_n, reg_m);
-            break;
-        default:
-            break;
-        }
-    }
-    else
+    /* LDR(register): always the checked path - the address is a runtime
+     * sum of two guest registers, never provably a host address. */
+    if (extsize != 3 || shift != 0)
     {
         if (shift)
         {
@@ -5589,43 +5751,22 @@ static bool trans_LDR(DisasContext *s)
                 la_slli_d(temp, temp, shift);
             }
         }
+    }
+    {
+        IR2_OPND off = (extsize == 3 && !shift) ? reg_m : temp;
+        static const size_t ldst_sizes[4] = { 1, 2, 4, 8 };
 
         switch (a->sz)
         {
         case 0:
-            if (a->sign)
-            { // LDRSB
-                la_ldx_b(reg_t, reg_n, temp);
-            }
-            else
-            { // LDRB
-                la_ldx_bu(reg_t, reg_n, temp);
-            }
-            break;
         case 1:
-            if (a->sign)
-            { // LDRSH
-                la_ldx_h(reg_t, reg_n, temp);
-            }
-            else
-            { // LDRH
-                la_ldx_hu(reg_t, reg_n, temp);
-            }
-            break;
         case 2:
-            if (a->sign)
-            { // LDRSW
-                la_ldx_w(reg_t, reg_n, temp);
-            }
-            else
-            { // LDR
-                la_ldx_wu(reg_t, reg_n, temp);
-            }
-            break;
-        case 3: // LDR
-            la_ldx_d(reg_t, reg_n, temp);
+        case 3:
+            lata_emit_guest_mem_load_call_reg(s, reg_t, reg_n, off,
+                                              ldst_sizes[a->sz], a->sign);
             break;
         default:
+            lata_unallocated_encoding(s);
             break;
         }
     }
@@ -5733,27 +5874,9 @@ static bool trans_STR(DisasContext *s)
         }
     }
 
-    if (extsize == 3 && !shift)
-    {
-        switch (a->sz)
-        {
-        case 0:
-            la_stx_b(reg_t, reg_n, reg_m);
-            break;
-        case 1:
-            la_stx_h(reg_t, reg_n, reg_m);
-            break;
-        case 2:
-            la_stx_w(reg_t, reg_n, reg_m);
-            break;
-        case 3:
-            la_stx_d(reg_t, reg_n, reg_m);
-            break;
-        default:
-            break;
-        }
-    }
-    else
+    /* STR(register): always the checked path, same contract as the register
+     * LDR above - the address is a runtime register sum. */
+    if (extsize != 3 || shift != 0)
     {
         if (shift)
         {
@@ -5766,22 +5889,22 @@ static bool trans_STR(DisasContext *s)
                 la_slli_d(temp, temp, shift);
             }
         }
+    }
+    {
+        IR2_OPND off = (extsize == 3 && !shift) ? reg_m : temp;
+        static const size_t ldst_sizes[4] = { 1, 2, 4, 8 };
 
         switch (a->sz)
         {
         case 0:
-            la_stx_b(reg_t, reg_n, temp);
-            break;
         case 1:
-            la_stx_h(reg_t, reg_n, temp);
-            break;
         case 2:
-            la_stx_w(reg_t, reg_n, temp);
-            break;
         case 3:
-            la_stx_d(reg_t, reg_n, temp);
+            lata_emit_guest_mem_store_call_reg(s, reg_t, reg_n, off,
+                                               ldst_sizes[a->sz]);
             break;
         default:
+            lata_unallocated_encoding(s);
             break;
         }
     }
@@ -5864,38 +5987,8 @@ static bool trans_LDR_v(DisasContext *s)
         }
     }
 
-    /* LDR(register), */
-    if (extsize == 3 && !shift)
-    {
-        switch (a->sz)
-        {
-        case 0:
-            la_vxor_v(vreg_t, vreg_t, vreg_t);
-            la_ldx_bu(temp, reg_n, reg_m);
-            la_vinsgr2vr_b(vreg_t, temp, 0);
-            break;
-        case 1:
-            la_vxor_v(vreg_t, vreg_t, vreg_t);
-            la_ldx_hu(temp, reg_n, reg_m);
-            la_vinsgr2vr_h(vreg_t, temp, 0);
-            break;
-        case 2:
-            la_vxor_v(vreg_t, vreg_t, vreg_t);
-            la_ldx_wu(temp, reg_n, reg_m);
-            la_vinsgr2vr_w(vreg_t, temp, 0);
-            break;
-        case 3:
-            la_fldx_d(vreg_t, reg_n, reg_m);
-            la_vinsgr2vr_d(vreg_t, zero_ir2_opnd, 1);
-            break;
-        case 4:
-            la_vldx(vreg_t, reg_n, reg_m);
-            break;
-        default:
-            break;
-        }
-    }
-    else
+    /* FP LDR(register): checked path only - runtime register-sum address. */
+    if (extsize != 3 || shift != 0)
     {
         if (shift)
         {
@@ -5908,33 +6001,37 @@ static bool trans_LDR_v(DisasContext *s)
                 la_slli_d(temp, temp, shift);
             }
         }
+    }
+    {
+        IR2_OPND off = (extsize == 3 && !shift) ? reg_m : temp;
 
-        /* LDR(register), */
         switch (a->sz)
         {
         case 0:
             la_vxor_v(vreg_t, vreg_t, vreg_t);
-            la_ldx_bu(temp, reg_n, temp);
+            lata_emit_guest_mem_load_call_reg(s, temp, reg_n, off, 1, false);
             la_vinsgr2vr_b(vreg_t, temp, 0);
             break;
         case 1:
             la_vxor_v(vreg_t, vreg_t, vreg_t);
-            la_ldx_hu(temp, reg_n, temp);
+            lata_emit_guest_mem_load_call_reg(s, temp, reg_n, off, 2, false);
             la_vinsgr2vr_h(vreg_t, temp, 0);
             break;
         case 2:
             la_vxor_v(vreg_t, vreg_t, vreg_t);
-            la_ldx_wu(temp, reg_n, temp);
+            lata_emit_guest_mem_load_call_reg(s, temp, reg_n, off, 4, false);
             la_vinsgr2vr_w(vreg_t, temp, 0);
             break;
         case 3:
-            la_fldx_d(vreg_t, reg_n, temp);
-            la_vinsgr2vr_d(vreg_t, zero_ir2_opnd, 1);
+            la_vxor_v(vreg_t, vreg_t, vreg_t);
+            lata_emit_guest_mem_load_call_reg(s, temp, reg_n, off, 8, false);
+            la_vinsgr2vr_d(vreg_t, temp, 0);
             break;
         case 4:
-            la_vldx(vreg_t, reg_n, temp);
+            lata_emit_guest_mem_load_bulk_reg(s, vreg_t, reg_n, off, 16);
             break;
         default:
+            lata_unallocated_encoding(s);
             break;
         }
     }
@@ -6016,32 +6113,8 @@ static bool trans_STR_v(DisasContext *s)
         }
     }
 
-    if (extsize == 3 && !shift)
-    {
-        switch (a->sz)
-        {
-        case 0:
-            la_vpickve2gr_bu(temp1, vreg_t, 0);
-            la_stx_b(temp1, reg_n, reg_m);
-            break;
-        case 1:
-            la_vpickve2gr_hu(temp1, vreg_t, 0);
-            la_stx_h(temp1, reg_n, reg_m);
-            break;
-        case 2:
-            la_fstx_s(vreg_t, reg_n, reg_m);
-            break;
-        case 3:
-            la_fstx_d(vreg_t, reg_n, reg_m);
-            break;
-        case 4:
-            la_vstx(vreg_t, reg_n, reg_m);
-            break;
-        default:
-            break;
-        }
-    }
-    else
+    /* FP STR(register): checked path only, same as the FP LDR above. */
+    if (extsize != 3 || shift != 0)
     {
         if (shift)
         {
@@ -6054,27 +6127,33 @@ static bool trans_STR_v(DisasContext *s)
                 la_slli_d(temp, temp, shift);
             }
         }
+    }
+    {
+        IR2_OPND off = (extsize == 3 && !shift) ? reg_m : temp;
 
         switch (a->sz)
         {
         case 0:
             la_vpickve2gr_bu(temp1, vreg_t, 0);
-            la_stx_b(temp1, reg_n, temp);
+            lata_emit_guest_mem_store_call_reg(s, temp1, reg_n, off, 1);
             break;
         case 1:
             la_vpickve2gr_hu(temp1, vreg_t, 0);
-            la_stx_h(temp1, reg_n, temp);
+            lata_emit_guest_mem_store_call_reg(s, temp1, reg_n, off, 2);
             break;
         case 2:
-            la_fstx_s(vreg_t, reg_n, temp);
+            la_vpickve2gr_wu(temp1, vreg_t, 0);
+            lata_emit_guest_mem_store_call_reg(s, temp1, reg_n, off, 4);
             break;
         case 3:
-            la_fstx_d(vreg_t, reg_n, temp);
+            la_vpickve2gr_d(temp1, vreg_t, 0);
+            lata_emit_guest_mem_store_call_reg(s, temp1, reg_n, off, 8);
             break;
         case 4:
-            la_vstx(vreg_t, reg_n, temp);
+            lata_emit_guest_mem_store_bulk_reg(s, vreg_t, reg_n, off, 16);
             break;
         default:
+            lata_unallocated_encoding(s);
             break;
         }
     }

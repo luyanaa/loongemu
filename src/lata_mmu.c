@@ -328,6 +328,97 @@ static LataGuestMemStatus mmu_access(LataMachine *m, CPUARMState *env,
     return LATA_MEM_OK;
 }
 
+/* ---- Device space: the machine's MMIO handlers ------------------------- */
+
+/* The guest-physical window the machine routes to its devices: GICD/GICC,
+ * the PL011 UART, the exit device and the banked timer window. Everything
+ * below RAM_BASE or inside RAM is memory; outside RAM but inside this window
+ * the walk's PA is served by the handlers, not faulted. */
+#define LATA_MMIO_WINDOW_BASE UINT64_C(0x1c000000)
+#define LATA_MMIO_WINDOW_END  UINT64_C(0x1c100000)
+
+static bool pa_in_device_window(uint64_t pa, size_t size)
+{
+    return size > 0u && size <= 8u &&
+           pa >= LATA_MMIO_WINDOW_BASE && pa + size <= LATA_MMIO_WINDOW_END;
+}
+
+/*
+ * One device access: walk the guest page, then serve the PA through the
+ * machine's MMIO handlers. Device spans never cross pages (device registers
+ * are page-contained), so one walk covers the access. The value channel
+ * carries the store datum or the load result; NULL value means a probe,
+ * which only proves the mapping and performs no side effect.
+ */
+static LataGuestMemStatus mmu_access_dev(LataMachine *m, CPUARMState *env,
+                                         uint32_t cpu, uint64_t vaddr,
+                                         size_t size, bool is_write,
+                                         bool is_unpriv, uint64_t *value)
+{
+    LataGuestMemStatus st;
+    uint64_t pa = 0;
+
+    if (value == NULL) {
+        return LATA_MEM_FAULT_TRANSLATION;
+    }
+    st = translate_one(m, env, cpu, vaddr, size, is_write, is_unpriv, &pa);
+    if (st != LATA_MEM_OK) {
+        return st;
+    }
+    if (!pa_in_device_window(pa, size)) {
+        return LATA_MEM_FAULT_UNMAPPED;
+    }
+    if (is_write) {
+        lata_machine_mmio_write(m, cpu, pa, (unsigned)size, *value);
+    } else {
+        *value = lata_machine_mmio_read(m, cpu, pa, (unsigned)size);
+    }
+    return LATA_MEM_OK;
+}
+
+/* The UNMAPPED fallback shared by the checked wrappers: walk-OK but outside
+ * RAM. Device space goes through the machine's MMIO handlers; anything else
+ * stays unmapped. `value` is the store datum or the load result; NULL means
+ * a probe, which only proves the mapping and performs no side effect. */
+static LataGuestMemStatus mmu_access_dev_fallback(LataMachine *m,
+                                                  CPUARMState *env,
+                                                  uint32_t cpu, uint64_t vaddr,
+                                                  size_t size, bool is_write,
+                                                  bool is_unpriv,
+                                                  uint64_t *value)
+{
+    if (value == NULL) {
+        /* A probe: prove the mapping, perform no side effect. */
+        uint64_t pa = 0;
+        LataGuestMemStatus st;
+
+        st = translate_one(m, env, cpu, vaddr, size, is_write, is_unpriv,
+                           &pa);
+        if (st != LATA_MEM_OK) {
+            return st;
+        }
+        return pa_in_device_window(pa, size) ? LATA_MEM_OK
+                                             : LATA_MEM_FAULT_UNMAPPED;
+    }
+    return mmu_access_dev(m, env, cpu, vaddr, size, is_write, is_unpriv,
+                          value);
+}
+
+/* Sign-extend a loaded value of `size` bytes (shared by the RAM and the
+ * device load paths). */
+static uint64_t load_sign_extend(uint64_t val, size_t size, bool is_signed)
+{
+    if (!is_signed) {
+        return val;
+    }
+    switch (size) {
+    case 1: return (uint64_t)(int64_t)(int8_t)val;
+    case 2: return (uint64_t)(int64_t)(int16_t)val;
+    case 4: return (uint64_t)(int64_t)(int32_t)val;
+    default: return val;
+    }
+}
+
 /* ---- The LataGuestMemOps surface --------------------------------------- */
 
 /* MMU off: the machine's identity model — guest VA == guest PA, and the PA
@@ -365,6 +456,7 @@ static LataGuestMemStatus mmu_probe(CPUARMState *env, uint64_t vaddr,
 {
     LataMachine *m = g_mmu_machine;
     uint64_t host;
+    LataGuestMemStatus st;
 
     if (m == NULL || !mmu_on(env)) {
         (void)clean_tbi;
@@ -373,9 +465,15 @@ static LataGuestMemStatus mmu_probe(CPUARMState *env, uint64_t vaddr,
     /* clean_tBI: the checked path takes the address as-is; TBI is an
      * instruction-bit detail the lowering applies before calling. */
     (void)clean_tbi;
-    return mmu_access(m, env, env->hartid, vaddr, size, is_write, false,
-                           false,
-                      &host);
+    st = mmu_access(m, env, env->hartid, vaddr, size, is_write, false,
+                    false, &host);
+    if (st == LATA_MEM_FAULT_UNMAPPED) {
+        /* walk-OK but not RAM: device space. A probe only proves the
+         * mapping; it performs no side effect. */
+        st = mmu_access_dev_fallback(m, env, env->hartid, vaddr, size,
+                                     is_write, false, NULL);
+    }
+    return st;
 }
 
 static LataGuestMemStatus mmu_load(CPUARMState *env, uint64_t vaddr,
@@ -416,6 +514,18 @@ static LataGuestMemStatus mmu_load(CPUARMState *env, uint64_t vaddr,
     }
     st = mmu_access(m, env, env->hartid, vaddr, size, false, false, false,
                         &host);
+    if (st == LATA_MEM_FAULT_UNMAPPED && out_value != NULL) {
+        /* walk-OK but not RAM: device space. */
+        uint64_t devval = 0;
+
+        st = mmu_access_dev_fallback(m, env, env->hartid, vaddr, size, false,
+                                     false, &devval);
+        if (st != LATA_MEM_OK) {
+            return st;
+        }
+        *out_value = load_sign_extend(devval, size, is_signed);
+        return LATA_MEM_OK;
+    }
     if (st != LATA_MEM_OK) {
         return st;
     }
@@ -423,21 +533,7 @@ static LataGuestMemStatus mmu_load(CPUARMState *env, uint64_t vaddr,
     for (size_t i = 0; i < size && i < 8; ++i) {
         val |= (uint64_t)p[i] << (i * 8u);
     }
-    if (is_signed) {
-        switch (size) {
-        case 1:
-            val = (uint64_t)(int64_t)(int8_t)val;
-            break;
-        case 2:
-            val = (uint64_t)(int64_t)(int16_t)val;
-            break;
-        case 4:
-            val = (uint64_t)(int64_t)(int32_t)val;
-            break;
-        default:
-            break;
-        }
-    }
+    val = load_sign_extend(val, size, is_signed);
     if (out_value != NULL) {
         *out_value = val;
     }
@@ -467,6 +563,17 @@ static LataGuestMemStatus mmu_store(CPUARMState *env, uint64_t vaddr,
     }
     st = mmu_access(m, env, env->hartid, vaddr, size, true, false, false,
                         &host);
+    if (st == LATA_MEM_FAULT_UNMAPPED) {
+        /* walk-OK but not RAM: device space; the handler owns the effect. */
+        uint64_t devval = value;
+
+        st = mmu_access_dev_fallback(m, env, env->hartid, vaddr, size, true,
+                                     false, &devval);
+        if (st != LATA_MEM_OK) {
+            return st;
+        }
+        return LATA_MEM_OK;
+    }
     if (st != LATA_MEM_OK) {
         return st;
     }
@@ -498,9 +605,15 @@ static LataGuestMemStatus mmu_load_bytes(CPUARMState *env, uint64_t vaddr,
         memcpy(dst, ip, size);
         return LATA_MEM_OK;
     }
-    /* Walk the whole span, then copy. */
+    /* Walk the whole span, then copy. A device span wider than 8 bytes is
+     * not served by the value-channel handlers: fault it (device bulk reads
+     * are not a thing this machine models). */
     st = mmu_access(m, env, env->hartid, vaddr, size, false, false, false,
                         &host);
+    if (st == LATA_MEM_FAULT_UNMAPPED) {
+        return mmu_access_dev_fallback(m, env, env->hartid, vaddr, size,
+                                       false, false, NULL);
+    }
     if (st != LATA_MEM_OK) {
         return st;
     }
@@ -534,6 +647,10 @@ static LataGuestMemStatus mmu_store_bytes(CPUARMState *env, uint64_t vaddr,
     }
     st = mmu_access(m, env, env->hartid, vaddr, size, true, false, false,
                         &host);
+    if (st == LATA_MEM_FAULT_UNMAPPED) {
+        return mmu_access_dev_fallback(m, env, env->hartid, vaddr, size,
+                                       true, false, NULL);
+    }
     if (st != LATA_MEM_OK) {
         return st;
     }
@@ -567,6 +684,18 @@ static LataGuestMemStatus mmu_load_unpriv(CPUARMState *env, uint64_t vaddr,
     }
     st = mmu_access(m, env, env->hartid, vaddr, size, false, false, true,
                     &host);
+    if (st == LATA_MEM_FAULT_UNMAPPED && out_value != NULL) {
+        /* walk-OK but not RAM: device space (the EL0 view of a device). */
+        uint64_t devval = 0;
+
+        st = mmu_access_dev_fallback(m, env, env->hartid, vaddr, size, false,
+                                     true, &devval);
+        if (st != LATA_MEM_OK) {
+            return st;
+        }
+        *out_value = load_sign_extend(devval, size, is_signed);
+        return LATA_MEM_OK;
+    }
     if (st != LATA_MEM_OK) {
         return st;
     }
@@ -614,6 +743,17 @@ static LataGuestMemStatus mmu_store_unpriv(CPUARMState *env, uint64_t vaddr,
     }
     st = mmu_access(m, env, env->hartid, vaddr, size, true, false, true,
                     &host);
+    if (st == LATA_MEM_FAULT_UNMAPPED) {
+        /* walk-OK but not RAM: device space (the EL0 view of a device). */
+        uint64_t devval = value;
+
+        st = mmu_access_dev_fallback(m, env, env->hartid, vaddr, size, true,
+                                     true, &devval);
+        if (st != LATA_MEM_OK) {
+            return st;
+        }
+        return LATA_MEM_OK;
+    }
     if (st != LATA_MEM_OK) {
         return st;
     }
@@ -657,6 +797,11 @@ static LataGuestMemStatus mmu_store_unpriv(CPUARMState *env, uint64_t vaddr,
  */
 static int64_t g_direct_delta[LATA_MACHINE_MAX_CPU];
 
+/* Isolation switch for the direct-span fast path (see the note inside
+ * direct_span_admissible). Exposed for the linux bring-up harness. */
+int g_direct_disabled;
+void lata_mmu_direct_disable(void) { g_direct_disabled = 1; }
+
 static uint64_t direct_epoch(CPUARMState *env)
 {
     uint64_t gen = 0;
@@ -682,6 +827,14 @@ static bool direct_span_admissible(CPUARMState *env, uint64_t vaddr,
                                    uint64_t size, bool is_write)
 {
     LataMachine *m = g_mmu_machine;
+
+    /* TEMPORARY isolation switch: the linux boot hit a host fault with a
+     * direct-span delta applied to the wrong site (the KASLR-shifted image
+     * mapping). Force the checked path until that is root-caused. */
+    if (g_direct_disabled) {
+        (void)env; (void)vaddr; (void)size; (void)is_write;
+        return false;
+    }
     uint32_t cpu;
     uint32_t need;
     bool pan;

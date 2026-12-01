@@ -179,7 +179,12 @@ const int reg_itemp_map[] = {
     REG_MAP_DEF(ITEMP3, la_t3),
     REG_MAP_DEF(ITEMP4, la_t4),
     REG_MAP_DEF(ITEMP5, la_t5),
-    // REG_MAP_DEF(ITEMP6, la_t6),
+    /* la_tp: unused by the LATA port (no TLS in the freestanding runtime, and
+     * neither the trampoline prologue nor the helper prologue touches r2).
+     * The software-NZCV path alone peaks at 5 concurrent temps and a
+     * regcache-backed SUBS then needs 7; t6-t8 are guest-register homes, so
+     * the pool was one short for real kernel code. */
+    REG_MAP_DEF(ITEMP6, la_tp),
     // REG_MAP_DEF(ITEMP7, la_t7),
     // REG_MAP_DEF(ITEMP8, la_t8),
     // REG_MAP_DEF(ITEMP9, la_ra),
@@ -194,6 +199,7 @@ const int reg_itemp_reverse_map[32] = {
     REG_MAP_DEF(la_t3, ITEMP3),
     REG_MAP_DEF(la_t4, ITEMP4),
     REG_MAP_DEF(la_t5, ITEMP5),
+    REG_MAP_DEF(la_tp, ITEMP6),
     // REG_MAP_DEF(la_t6, ITEMP6),
     // REG_MAP_DEF(la_t7, ITEMP7),
     // REG_MAP_DEF(la_t8, ITEMP8),
@@ -349,20 +355,87 @@ RA_ALLOC_FUNC(trace, IR2_OPND_GPR)
 /* ra_alloc_src */
 RA_ALLOC_FUNC(scr, IR2_OPND_SCR);
 /* ra_alloc_itemp_num() */
+/* Temp-lifecycle ring, defined below ra_free_itemp. */
+extern uint64_t lata_itemp_ring[128];
+extern unsigned lata_itemp_ring_idx;
+extern bool lata_itemp_ring_on;
+static void lata_itemp_log(uint64_t pc, int slot, int is_free);
+
 static int ra_alloc_itemp_num(void)
 {
     int itemp_num, cto_num;
     uint16_t full = (uint16_t)((1u << itemp_status_num) - 1u);
+    uint64_t caller = (uint64_t)__builtin_return_address(0);
 
     if ((lsenv->tr_data->itemp_status & full) == full) {
         lata_regcache_evict_itemp();
     }
     cto_num = __builtin_ctz(~(unsigned)lsenv->tr_data->itemp_status);
+    if (cto_num >= itemp_status_num) {
+        /* Exhaustion diagnostics: which temps are live, who holds them, and
+         * the caller of the allocation that failed. The freestanding fprintf
+         * is a puts-only stub, so format by hand. */
+        int span = lsenv->tr_data->tb_insn_count;
+        uint64_t last_pc =
+            span > 0 ? lsenv->tr_data->tb_insn_pc[span - 1] : 0;
+        char buf[24];
+
+        buf[0] = '0';
+        buf[1] = 'x';
+        for (int i = 0; i < 16; i++) {
+            buf[2 + i] = "0123456789abcdef"[(last_pc >> ((15 - i) * 4)) & 0xf];
+        }
+        buf[18] = '\0';
+        fprintf(stderr, "itemp exhaust: insn_cnt=");
+        /* span <= LATA_TB_MAP_SPANS, small enough for a fixed dump */
+        {
+            int v = span;
+            char nb[12];
+            int i = 11;
+
+            nb[i] = '\0';
+            if (v == 0) {
+                nb[--i] = '0';
+            }
+            while (v && i > 0) {
+                nb[--i] = (char)('0' + (v % 10));
+                v /= 10;
+            }
+            fprintf(stderr, "%s", &nb[i]);
+        }
+        fprintf(stderr, " last_pc=");
+        fprintf(stderr, "%s", buf);
+        fprintf(stderr, "\n");
+        /* The last 32 temp events: caller address, slot, a/f. */
+        for (unsigned i = 0; i < 32; i++) {
+            unsigned idx = (unsigned)(lata_itemp_ring_idx - 32u + i);
+            uint64_t ev = lata_itemp_ring[idx & 127u];
+            uint64_t caller_pc = ev >> 8;
+            int slot = (int)(ev & 31u);
+            int is_free = (int)((ev >> 5) & 1u);
+
+            buf[0] = is_free ? 'f' : 'a';
+            buf[1] = ' ';
+            for (int j = 0; j < 4; j++) {
+                buf[2 + j] = "0123456789abcdef"[((unsigned)slot >>
+                                                 ((3 - j) * 4)) & 0xf];
+            }
+            buf[6] = ' ';
+            for (int j = 0; j < 16; j++) {
+                buf[7 + j] =
+                    "0123456789abcdef"[(caller_pc >> ((15 - j) * 4)) & 0xf];
+            }
+            buf[23] = '\0';
+            fprintf(stderr, "%s", buf);
+            fprintf(stderr, "\n");
+        }
+    }
     lsassertm(cto_num < itemp_status_num,
               "\n%s:%d alloc itemp failed, cto_num %d\n",
               __func__, __LINE__, cto_num);
     itemp_num = reg_itemp_map[cto_num];
     BITS_SET(lsenv->tr_data->itemp_status, 1 << cto_num);
+    lata_itemp_log(caller, cto_num, 0);
     return itemp_num;
 }
 /* ra_alloc_ftemp_num(): spill a cold guest register when the pool is dry. */
@@ -486,8 +559,27 @@ IR2_OPND ra_alloc_itemp(void)
     return ir2_opnd;
 }
 
+/* Temp-lifecycle ring for exhaustion post-mortems: [pc, event] pairs, event
+ * bit 15 set on free. Filled only while an embedder opt-in flag is set, so
+ * production translation pays one store at most. */
+uint64_t lata_itemp_ring[128];
+unsigned lata_itemp_ring_idx;
+bool lata_itemp_ring_on;
+
+static void lata_itemp_log(uint64_t pc, int slot, int is_free)
+{
+    if (!lata_itemp_ring_on) {
+        return;
+    }
+    lata_itemp_ring[lata_itemp_ring_idx & 127u] =
+        (pc << 8) | (uint64_t)((is_free << 5) | (slot & 31u));
+    lata_itemp_ring_idx++;
+}
+
 void ra_free_itemp(int phy_id)
 {
+    lata_itemp_log((uint64_t)__builtin_return_address(0),
+                   reg_itemp_reverse_map[phy_id], 1);
     if (lata_regcache_free_itemp(phy_id)) {
         return;
     }

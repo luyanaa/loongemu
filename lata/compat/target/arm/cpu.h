@@ -100,6 +100,11 @@ typedef struct CPUARMState {
         uint32_t last_exception_index;
         uint32_t last_exception_syndrome;
         uint32_t last_exception_target_el;
+        /* Set by the machine's strong helper_exception_with_syndrome: a
+         * synchronous guest exception was raised inside a block and is
+         * waiting for delivery at the block boundary (dispatch_once).
+         * The inline FP-trap path delivers itself and leaves this clear. */
+        bool last_exception_pending;
         struct {
             uint64_t base;
             uint64_t size;
@@ -116,6 +121,14 @@ typedef struct CPUARMState {
     uint64_t elr_el1;
     uint64_t esr_el1;
     uint64_t spsr_el1;
+    /* Data fault address (FAR_EL1): the VA of the last data abort. */
+    uint64_t far_el1;
+    /* SP_EL0: at EL1 the AArch64 kernel keeps `current` here; the scheduler
+     * reads it constantly. Unmodeled, every `current` dereference faults. */
+    uint64_t sp_el0;
+    /* TPIDR_EL1: the per-CPU offset (0 = CPU 0's percpu base in this
+     * machine). */
+    uint64_t tpidr_el1;
     /* PC of the FP instruction that may raise a trap (set by its lowering). */
     uint64_t fp_trap_pc;
     /* Stage-1 MMU state (the walker reads these; see loongemu/lata-machine.h

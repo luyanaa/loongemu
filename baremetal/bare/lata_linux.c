@@ -24,6 +24,7 @@
 #include "tcg/tcg.h"
 #include "loongemu/lata-machine.h"
 #include "lata-dispatch.h"
+#include "lata-mem.h"
 
 /* The real translator pipeline, linked from the LATA core. */
 extern void lata_tr_data_init(void *env);
@@ -251,11 +252,10 @@ static void drv_enter(void *opaque, uint64_t pc, void *code_addr)
     milestone_scan();
 }
 
-/* Strong override of the weak guest-fetch hook: identity-mapped code. */
-uint32_t lata_guest_ldl(uint64_t addr)
-{
-    return *(const uint32_t *)(uintptr_t)addr;
-}
+/* No local lata_guest_ldl override: the linux image links the machine's
+ * walking fetch hook (build/lata_mmu_linux_bare.o). An identity override here
+ * read kernel VAs raw once the guest turned its MMU on, and the fetch faulted
+ * with nowhere to go. */
 
 void lata_fdt_trace(const char *msg)
 {
@@ -276,6 +276,12 @@ static uint64_t now_host_ticks(void)
     return v;
 }
 
+/* The dispatcher's phase timers read the same counter (100 MHz). */
+uint64_t lata_time_now(void)
+{
+    return now_host_ticks();
+}
+
 void kmain(void);
 __asm__(".text\n.globl _start\n_start:\n"
         "  pcalau12i $sp, %pc_hi20(kstack)\n"
@@ -285,6 +291,88 @@ __asm__(".text\n.globl _start\n_start:\n"
         "1:\n  b 1b\n");
 /* 2 MiB: the translator recurses further than 1 MiB allows (same as LATR). */
 static uint8_t kstack[2u << 20] __attribute__((aligned(16), used));
+
+/*
+ * Fatal outer-fault reporter. The VMM runs with its own identity mapping and
+ * no exception vector of its own, so any native memory fault inside generated
+ * code (a lowering bug letting a guest VA reach a raw host access) is
+ * unrecoverable. Without this handler the outer CPU takes the fault, finds
+ * EENTRY = 0, and silently spins at PC 0 - which cost a whole debug round.
+ * The stub reads ERA / BADV / ESTAT and parks after printing them.
+ */
+void lata_linux_exc_entry(void);
+void lata_linux_exc_report(uint64_t era, uint64_t badv, uint64_t estat);
+__asm__(".text\n.globl lata_linux_exc_entry\n"
+        "lata_linux_exc_entry:\n"
+        "  csrrd $a0, 0x6\n"   /* ERA   */
+        "  csrrd $a1, 0x7\n"   /* BADV  */
+        "  csrrd $a2, 0x5\n"   /* ESTAT */
+        "  bl lata_linux_exc_report\n"
+        "2:\n  b 2b\n");
+
+void lata_linux_exc_report(uint64_t era, uint64_t badv, uint64_t estat)
+{
+    latx_bare_uart_puts("\nlata-linux: HOST FAULT era=");
+    puthex(era);
+    latx_bare_uart_puts(" badv=");
+    puthex(badv);
+    latx_bare_uart_puts(" estat=");
+    puthex(estat);
+    latx_bare_uart_puts("\n");
+    /* Post-mortem straight from the dying process: dispatch counters, the
+     * last entered TBs, and the arena bytes at the faulting PC. */
+    {
+        extern uint64_t lata_pc_trace[64];
+        extern unsigned lata_pc_trace_idx;
+
+        latx_bare_uart_puts(" pc_trace:");
+        for (int i = 16; i > 0; i--) {
+            unsigned idx = (unsigned)(lata_pc_trace_idx - (unsigned)i);
+
+            latx_bare_uart_puts(" ");
+            puthex(lata_pc_trace[idx & 63u]);
+        }
+        latx_bare_uart_puts("\n");
+    }
+    {
+        const uint32_t *pc = (const uint32_t *)(uintptr_t)(era & ~3ull);
+
+        latx_bare_uart_puts(" arena at era:");
+        for (int i = -4; i < 4; i++) {
+            latx_bare_uart_puts(" ");
+            puthex(pc[i]);
+        }
+        latx_bare_uart_puts("\n");
+    }
+    latx_bare_uart_puts(" tbs=");
+    put_dec(machine.cpu[0].tbs);
+    latx_bare_uart_puts(" guest_pc=");
+    puthex(machine.cpu[0].env.pc);
+    latx_bare_uart_puts(" tr=");
+    put_dec(machine.trap_count);
+    latx_bare_uart_puts("\n");
+    {
+        /* The guest words at the faulting guest PC, read through the guest
+         * MMU: which A64 instruction's lowering faulted on the host. */
+        CPUARMState *ge = &machine.cpu[0].env;
+
+        latx_bare_uart_puts(" guest insns at pc:");
+        for (int i = -4; i < 8; i++) {
+            uint64_t va = ge->pc + (uint64_t)i * 4u;
+            uint64_t v = 0;
+
+            if (lata_guest_mem_load(ge, va, 4, false, &v) == LATA_MEM_OK) {
+                latx_bare_uart_puts(" ");
+                puthex(v);
+            } else {
+                latx_bare_uart_puts(" -------");
+            }
+        }
+        latx_bare_uart_puts("\n");
+    }
+    for (;;) {
+    }
+}
 
 void kmain(void)
 {
@@ -296,11 +384,41 @@ void kmain(void)
     uint64_t last_reported = 0;
     int rc = 0;
 
+#ifdef LATA_FORCE_NO_LBT
+    /* Mainline QEMU advertises CPUCFG.2[22]=1 yet cannot decode the LBT-ARM
+     * instructions the BT path emits (setarmj et al), so TB#0 dies with an
+     * Instruction Non-Existent exception and no exception vector is installed.
+     * Same switch as the ISA and SMP images: software NZCV unless the image was
+     * built without the define. */
+    {
+        extern void lata_force_no_lbt(void);
+
+        lata_force_no_lbt();
+    }
+#endif
     latx_bare_uart_puts("lata-linux: begin image=");
     put_dec(image_len);
     latx_bare_uart_puts(" initrd=");
     put_dec(initrd_len);
     latx_bare_uart_puts("\n");
+
+    {
+        extern bool lata_itemp_ring_on;
+
+        lata_itemp_ring_on = true;
+    }
+    /* Install the fatal-fault reporter: EENTRY (CSR 0xc) with ECFG.VS = 0 so
+     * every exception lands at the entry point itself. */
+    __asm__ volatile("csrwr %0, 0xc" ::
+                         "r"((uint64_t)(uintptr_t)lata_linux_exc_entry)
+                     : "memory");
+    {
+        uint64_t ecfg;
+
+        __asm__ volatile("csrrd %0, 0x4" : "=r"(ecfg));
+        ecfg &= ~(7ull << 16); /* ECFG.VS = 0 */
+        __asm__ volatile("csrwr %0, 0x4" :: "r"(ecfg) : "memory");
+    }
 
     if (!lata_machine_init(&machine, machine_ram, GUEST_RAM_SIZE, 1,
                            machine_work, sizeof(machine_work))) {
@@ -355,6 +473,19 @@ void kmain(void)
         return;
     }
     lata_machine_mmu_ops_enable(&machine);
+    /* Isolation experiment (kept for the next root-cause pass): disabling
+     * the direct-span fast path makes the boot die EARLIER (a pc=0 spiral
+     * during head.S), so the checked-only path is not a fallback yet. The
+     * linux-boot blocker is a direct-span delta applied at the wrong site
+     * (the KASLR-shifted image mapping: t2 carried one site's delta,
+     * 0x800000200000, into another site's native load). */
+    {
+#if 0
+        extern void lata_mmu_direct_disable(void);
+
+        lata_mmu_direct_disable();
+#endif
+    }
     /* FPE+SSE: the exit stub touches FCSR; EUEN is clear at reset. */
     {
         uint64_t euen = (1u << 0) | (1u << 1);
@@ -387,14 +518,39 @@ void kmain(void)
         }
         milestone_scan();
         if (machine.cpu[0].tbs != last_reported) {
+            extern uint64_t lata_time_translate;
+            extern uint64_t lata_time_enter;
+            static uint64_t last_tr, last_en, last_ticks_report;
+
             latx_bare_uart_puts("lata-linux: tbs=");
             put_dec(machine.cpu[0].tbs);
             latx_bare_uart_puts(" pc=");
             puthex(machine.cpu[0].env.pc);
             latx_bare_uart_puts(" log=");
             put_dec(g_log_len);
-            latx_bare_uart_puts("\n");
+            latx_bare_uart_puts(" uart=");
+            put_dec(machine.uart_bytes);
+            latx_bare_uart_puts(" esr=");
+            puthex(machine.cpu[0].env.esr_el1);
+            latx_bare_uart_puts(" far=");
+            puthex(machine.cpu[0].env.sve_ctrl.last_fault_va);
+            latx_bare_uart_puts(" elr=");
+            puthex(machine.cpu[0].env.elr_el1);
+            /* Phase split since the last line: translate vs execute, in
+             * host ms (100 MHz), plus the machine-tick share. */
+            latx_bare_uart_puts(" tr_ms=");
+            put_dec((lata_time_translate - last_tr) / 100000u);
+            latx_bare_uart_puts(" en_ms=");
+            put_dec((lata_time_enter - last_en) / 100000u);
+            if (last_ticks_report != 0) {
+                latx_bare_uart_puts(" tick_ms=");
+                put_dec((now - last_ticks_report) / 100000u);
+            }
+            last_tr = lata_time_translate;
+            last_en = lata_time_enter;
+            last_ticks_report = now;
             last_reported = machine.cpu[0].tbs;
+            latx_bare_uart_puts("\n");
         }
         if (rc == 3) {
             latx_bare_uart_puts("lata-linux: cpu left the machine\n");
@@ -424,18 +580,42 @@ void kmain(void)
         }
         /* The wedge this boot actually hits: tbs advances forever but the
          * guest PC never moves - a hot loop round-tripping the dispatcher.
-         * Detect it by the unchanged guest PC, then dump the full state. */
+         * Detect it by the unchanged guest PC, then dump the full state.
+         * A genuinely long loop (a multi-megabyte DC ZVA memset spans
+         * several batches) also ends every batch on the same PC, so the
+         * register fingerprint must freeze too before this is a wedge. */
         {
             static uint64_t stall_pc;
             static int stall_rounds;
+            static uint64_t fp_prev, fp_cur;
 
-            if (machine.cpu[0].env.pc == stall_pc) {
+            fp_cur = machine.cpu[0].env.xregs[0] ^
+                     (machine.cpu[0].env.xregs[2] << 17) ^
+                     (machine.cpu[0].env.xregs[8] << 1) ^
+                     (machine.cpu[0].env.xregs[29] << 3) ^
+                     (machine.cpu[0].env.xregs[30] << 5) ^
+                     (machine.cpu[0].env.xregs[31] << 7) ^
+                     (machine.cpu[0].env.esr_el1 << 11) ^
+                     (machine.cpu[0].env.sve_ctrl.last_fault_va << 13);
+
+            if (machine.cpu[0].env.pc == stall_pc && fp_cur == fp_prev) {
                 stall_rounds++;
+                if (stall_rounds > 0 && stall_rounds < 8) {
+                    /* Watch the loop-carried registers across batches. */
+                    latx_bare_uart_puts("lata-linux: stall watch r=");
+                    put_dec(stall_rounds);
+                    latx_bare_uart_puts(" x2=");
+                    puthex(machine.cpu[0].env.xregs[2]);
+                    latx_bare_uart_puts(" x8=");
+                    puthex(machine.cpu[0].env.xregs[8]);
+                    latx_bare_uart_puts("\n");
+                }
             } else {
                 stall_pc = machine.cpu[0].env.pc;
                 stall_rounds = 0;
             }
-            if (stall_rounds == 4) {
+            fp_prev = fp_cur;
+            if (stall_rounds == 8) {
                 CPUARMState *e = &machine.cpu[0].env;
                 static const char *names[8] = { "x0", "x1", "x2", "x3",
                                                 "x4", "x5", "x29", "x30" };
@@ -520,6 +700,58 @@ void kmain(void)
                         latx_bare_uart_puts("]");
                     }
                     latx_bare_uart_puts("\n");
+                }
+                {
+                    /* Ground truth for the wedge: the guest words at the
+                     * stalled PC, read through the guest MMU. */
+                    CPUARMState *ge = &machine.cpu[0].env;
+
+                    latx_bare_uart_puts("\n  insns at pc:");
+                    for (int i = -4; i < 8; i++) {
+                        uint64_t va = ge->pc + (uint64_t)i * 4u;
+                        uint64_t v = 0;
+
+                        if (lata_guest_mem_load(ge, va, 4, false, &v) ==
+                            LATA_MEM_OK) {
+                            latx_bare_uart_puts(" ");
+                            puthex(v);
+                        } else {
+                            latx_bare_uart_puts(" -------");
+                        }
+                    }
+                    latx_bare_uart_puts("\n");
+                }
+                if (machine.dispatch != NULL) {
+                    /* The native words of the cached TB at the stall PC:
+                     * what the guest instruction actually lowered to. */
+                    LataDispatch *dd = machine.dispatch;
+                    const uint32_t *code = NULL;
+                    uint32_t code_size = 0;
+
+                    for (uint32_t i = 0; i < dd->cache.capacity; i++) {
+                        const TbCacheEntry *en = &dd->cache.entries[i];
+
+                        if (en->used && en->pc == machine.cpu[0].env.pc) {
+                            code = (const uint32_t *)(uintptr_t)en->code;
+                            code_size = en->code_size;
+                            latx_bare_uart_puts("\n  tb code_size=");
+                            puthex(code_size);
+                            break;
+                        }
+                    }
+                    if (code != NULL) {
+                        unsigned n = code_size / 4u;
+
+                        latx_bare_uart_puts("\n  tb native:");
+                        for (unsigned j = 0; j < n; j++) {
+                            if ((j & 7u) == 0) {
+                                latx_bare_uart_puts("\n   ");
+                            }
+                            latx_bare_uart_puts(" ");
+                            puthex(code[j]);
+                        }
+                        latx_bare_uart_puts("\n");
+                    }
                 }
                 latx_bare_uart_puts("\n");
                 /* Park instead of exiting: the frozen guest state stays

@@ -7,6 +7,72 @@
 #include "../target/arm/lata/include/lata.h"
 #include "../target/arm/lata/include/lata-cpu-profile.h"
 
+/* ---- Guest synchronous exceptions: record, deliver at the boundary ---- */
+
+/*
+ * Strong override of the runtime's weak record-only stub. A synchronous
+ * guest exception raised from inside generated code (unallocated encoding,
+ * a checked mem-op fault, the FP trap) must reach the guest's VBAR_EL1
+ * vector, exactly as real hardware would. The raise happens mid-block with
+ * the guest architectural state still partly in host registers, so delivery
+ * waits for the block boundary: this helper only records the pending
+ * exception, and dispatch_once() delivers it through lata_take_exception()
+ * once the state is committed. The FP-trap path delivers itself inline and
+ * never sets the pending flag, so it is not double-delivered.
+ */
+void helper_exception_with_syndrome(CPUARMState *env, uint32_t excp,
+                                    uint32_t syndrome)
+{
+    if (env == NULL) {
+        return;
+    }
+    env->sve_ctrl.last_exception_index = excp;
+    env->sve_ctrl.last_exception_syndrome = syndrome;
+    env->sve_ctrl.last_exception_pending = true;
+}
+
+/* Map the recorded exception class onto the vector-table column. Every
+ * exception class this machine raises is synchronous (UDEF, data abort,
+ * SVC, FP trap); an asynchronous class would have its own delivery path. */
+static unsigned excp_vector_index(uint32_t excp)
+{
+    switch (excp) {
+    case 4u: /* EXCP_DATA_ABORT */
+    case 1u: /* EXCP_UDEF */
+    case 2u: /* EXCP_SWI */
+    case 7u: /* EXCP_AA64_FPTRAP */
+        return 0u; /* synchronous, current EL with SP_ELx */
+    default:
+        return 0u; /* fail closed onto the synchronous vector */
+    }
+}
+
+/*
+ * Deliver one pending guest exception at the block boundary. Returns 1 if
+ * an exception was delivered. ELR is the recorded PC (the faulting
+ * instruction for aborts and UDEF); FAR is the faulting VA for data aborts.
+ */
+static int deliver_pending_exception(LataMachine *m, LataMachineCpu *hart)
+{
+    CPUARMState *env = &hart->env;
+    uint32_t excp;
+    uint32_t syndrome;
+    uint64_t far;
+    unsigned vector;
+
+    (void)m;
+    if (!env->sve_ctrl.last_exception_pending) {
+        return 0;
+    }
+    excp = env->sve_ctrl.last_exception_index;
+    syndrome = env->sve_ctrl.last_exception_syndrome;
+    far = (excp == 4u) ? env->sve_ctrl.last_fault_va : 0u;
+    env->sve_ctrl.last_exception_pending = false;
+    vector = excp_vector_index(excp);
+    (void)lata_take_exception(env, vector, syndrome, env->pc, far);
+    return 1;
+}
+
 /* ---- Hart sync (plain C11 atomics, hosted and freestanding) ---------- */
 
 void lata_hart_sync_init(LataHartSync *sync)
@@ -1150,6 +1216,12 @@ static int dispatch_once(LataMachine *m, uint32_t cpu_index)
     } else if (m->enter_tb != NULL) {
         m->enter_tb(&hart->env, NULL);
     }
+    /* A synchronous guest exception raised inside the block (an unallocated
+     * encoding, a checked mem-op fault, the FP trap) is delivered here, at
+     * the block boundary where the guest architectural state is committed:
+     * ESR/ELR/SPSR/FAR land, PSTATE masks DAIF, and the PC moves onto the
+     * VBAR_EL1 vector. The next dispatch enters the handler. */
+    (void)deliver_pending_exception(m, hart);
     if (m->exit_request != 0) {
         /* The block reached the exit device: the machine stops. */
         lata_hart_request_exit(&hart->park);

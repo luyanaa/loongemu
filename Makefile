@@ -1044,6 +1044,16 @@ build/lata_mmu_bare.o: src/lata_mmu.c include/loongemu/lata-machine.h \
 	@mkdir -p build
 	$(CLANG) $(LATA_BARE_CFLAGS) -Iinclude -DLATA_MACHINE_NO_FETCH_HOOK -c $< -o $@
 
+# The Linux-image variant keeps the machine's walking fetch hook: the guest
+# turns its MMU on mid-boot and then fetches kernel VAs, which only resolve
+# through the Stage-1 walker. The identity tests compile the hook out because
+# they run without a machine to walk through.
+build/lata_mmu_linux_bare.o: src/lata_mmu.c include/loongemu/lata-machine.h \
+                             include/loongemu/arm64_paging.h \
+                             target/arm/lata/sysreg-lookup.c
+	@mkdir -p build
+	$(CLANG) $(LATA_BARE_CFLAGS) -Iinclude -c $< -o $@
+
 build/lata_paging_bare.o: src/arm64_paging.c include/loongemu/arm64_paging.h
 	@mkdir -p build
 	$(CLANG) $(LATA_BARE_CFLAGS) -Iinclude -c $< -o $@
@@ -1065,7 +1075,7 @@ build/bare_lata_smp.elf: baremetal/bare/lata_smp_test.c \
                          build/lata_miniglib.o build/lata_libc_min.o \
                          baremetal/bare/bare.lds
 	@mkdir -p build
-	$(CLANG) $(LATA_BARE_CFLAGS) -c $< -o build/lata_smp_test.o
+	$(CLANG) $(LATA_BARE_CFLAGS) -DLATA_FORCE_NO_LBT -c $< -o build/lata_smp_test.o
 	$(LD_LLD) --emit-relocs -T baremetal/bare/bare.lds -e _start \
 	   build/lata_smp_test.o build/lata_smp_blob.o \
 	   build/lata_machine_bare.o build/lata_gic_bare.o \
@@ -1131,18 +1141,19 @@ build/bare_lata_linux.elf: baremetal/bare/lata_linux.c \
                            build/lata_linux_blob.o \
                            build/lata_linux_initrd_blob.o \
                            build/lata_machine_bare.o build/lata_gic_bare.o \
-                           build/lata_mmu_bare.o build/lata_paging_bare.o \
+                           build/lata_mmu_linux_bare.o build/lata_paging_bare.o \
                            build/lata_timer_bare.o build/lata_fdt_bare.o \
                            lata-core \
                            build/lata_miniglib.o build/lata_libc_min.o \
                            baremetal/bare/bare.lds
 	@mkdir -p build
-	$(CLANG) $(LATA_BARE_CFLAGS) -DLATA_MACHINE_TRACE -c $< -o build/lata_linux.o
+	$(CLANG) $(LATA_BARE_CFLAGS) -DLATA_MACHINE_TRACE -DLATA_FORCE_NO_LBT \
+	   -c $< -o build/lata_linux.o
 	$(LD_LLD) --emit-relocs -T baremetal/bare/bare.lds -e _start \
 	   build/lata_linux.o build/lata_linux_blob.o \
 	   build/lata_linux_initrd_blob.o \
 	   build/lata_machine_bare.o build/lata_gic_bare.o \
-	   build/lata_mmu_bare.o build/lata_paging_bare.o \
+	   build/lata_mmu_linux_bare.o build/lata_paging_bare.o \
 	   build/lata_timer_bare.o build/lata_fdt_bare.o \
 	   build/lata_miniglib.o build/lata_libc_min.o \
 	   lata/build/liblata_core.a -o $@

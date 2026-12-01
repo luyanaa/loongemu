@@ -98,6 +98,22 @@ static const LataSysRegEntry g_sysreg_table[] = {
       (int)offsetof(CPUARMState, tcr_el1) },
     { LATA_SYS_KEY(3, 0, 10, 2, 0), "MAIR_EL1",
       (int)offsetof(CPUARMState, mair_el1) },
+    /* SP_EL0: the AArch64 kernel keeps `current` here at EL1; the scheduler
+     * reads it constantly (mrs sp_el0 / msr sp_el0 in entry.S and context
+     * switch). Unmodeled, every `current` dereference faults. */
+    { LATA_SYS_KEY(3, 0, 4, 1, 0), "SP_EL0",
+      (int)offsetof(CPUARMState, sp_el0) },
+    /* TPIDR_EL1: the per-CPU offset (0 for CPU 0 in this machine). */
+    { LATA_SYS_KEY(3, 0, 13, 0, 4), "TPIDR_EL1",
+      (int)offsetof(CPUARMState, tpidr_el1) },
+    /* FAR_EL1: the faulting VA of the last data/instruction abort, which
+     * the machine records in sve_ctrl.last_fault_va before delivery. */
+    { LATA_SYS_KEY(3, 0, 6, 0, 0), "FAR_EL1",
+      (int)offsetof(CPUARMState, sve_ctrl.last_fault_va) },
+    /* FAR_EL1: the faulting VA of the last data/instruction abort, which
+     * the machine records in sve_ctrl.last_fault_va before delivery. */
+    { LATA_SYS_KEY(3, 0, 6, 0, 0), "FAR_EL1",
+      (int)offsetof(CPUARMState, sve_ctrl.last_fault_va) },
     /* TLBI encodings decode with op0 = 1 (SYS class, bits 20:19 = 01). */
     { LATA_SYS_KEY(1, 0, 8, 7, 0), "TLBI_VMALLE1", -1 },
     { LATA_SYS_KEY(1, 0, 8, 7, 1), "TLBI_VAE1", -1 },

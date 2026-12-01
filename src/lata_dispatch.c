@@ -101,6 +101,19 @@ static bool lata_dispatch_reclaim(LataDispatch *d)
  * reclaim). The machine calls this from dispatch_once; the run loop below
  * calls it until halt.
  */
+/* Phase timing, served by embedders that have a counter. The weak default
+ * returns 0, and the accumulators then stay 0 (the host tests never pay a
+ * syscall for instrumentation they did not ask for). Read-only for the
+ * embedder: a boot harness prints the split between translation and
+ * execution per progress line. */
+__attribute__((weak)) uint64_t lata_time_now(void)
+{
+    return 0;
+}
+
+uint64_t lata_time_translate;
+uint64_t lata_time_enter;
+
 bool lata_dispatch_step(LataDispatch *d)
 {
     uint64_t pc, asid, mapping_epoch;
@@ -138,11 +151,14 @@ bool lata_dispatch_step(LataDispatch *d)
 
     e = tbc_lookup_mode(&d->cache, pc, mapping_epoch, asid, el, 0);
     if (e != NULL) {
+        uint64_t t0 = lata_time_now();
+
         d->cache_hits++;
         code = (void *)(uintptr_t)e->code;
         d->in_tb = 1;
         d->ops->enter(d->opaque, pc, code);
         d->in_tb = 0;
+        lata_time_enter += lata_time_now() - t0;
         d->executed++;
         return true;
     }
@@ -163,9 +179,14 @@ bool lata_dispatch_step(LataDispatch *d)
     code = d->arena + off;
     capacity = d->arena_size - off;
     memset(&result, 0, sizeof(result));
-    if (d->ops->translate(d->opaque, pc, code, capacity, &result) != 0 ||
-        result.code_size == 0) {
-        return false;
+    {
+        uint64_t t0 = lata_time_now();
+        int rc = d->ops->translate(d->opaque, pc, code, capacity, &result);
+
+        lata_time_translate += lata_time_now() - t0;
+        if (rc != 0 || result.code_size == 0) {
+            return false;
+        }
     }
     if (result.code_size > capacity) {
         d->refused++;
@@ -182,9 +203,14 @@ bool lata_dispatch_step(LataDispatch *d)
         e->code_size = bytes;
     }
     d->arena_used = off + ((bytes + 15u) & ~15u);
-    d->in_tb = 1;
-    d->ops->enter(d->opaque, pc, code);
-    d->in_tb = 0;
+    {
+        uint64_t t0 = lata_time_now();
+
+        d->in_tb = 1;
+        d->ops->enter(d->opaque, pc, code);
+        d->in_tb = 0;
+        lata_time_enter += lata_time_now() - t0;
+    }
     d->executed++;
     return true;
 }
