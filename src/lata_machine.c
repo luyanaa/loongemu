@@ -653,6 +653,8 @@ int lata_machine_init(LataMachine *m, uint8_t *ram, uint64_t ram_size,
         lata_hart_sync_init(&hart->park);
         lata_chain_init(&hart->chain, 0); /* P0: chaining disabled */
         if (lata_timer_init(&hart->timer, &m->sys.gic, cpu, 30u,
+                            LATA_MACHINE_TIMEBASE) == 1 &&
+            lata_timer_init(&hart->vtimer, &m->sys.gic, cpu, 27u,
                             LATA_MACHINE_TIMEBASE) == 1) {
             online++;
         }
@@ -1330,6 +1332,14 @@ void lata_machine_tick(LataMachine *m, uint64_t ticks)
              LATA_TIMER_CTL_ISTATUS) != 0) {
             /* The comparator came due: latch the PPI and wake the CPU. */
             lata_gic_set_line(&m->sys.gic, cpu, 30u, 1);
+            lata_chain_break(&m->cpu[cpu].chain, LATA_CHAIN_BREAK_INTERRUPT);
+        }
+        /* The virtual timer shares the system counter; only its comparator
+         * and control are banked. */
+        lata_timer_advance(&m->cpu[cpu].vtimer, ticks);
+        if ((lata_timer_read_ctl(&m->cpu[cpu].vtimer) &
+             LATA_TIMER_CTL_ISTATUS) != 0) {
+            lata_gic_set_line(&m->sys.gic, cpu, 27u, 1);
             lata_chain_break(&m->cpu[cpu].chain, LATA_CHAIN_BREAK_INTERRUPT);
         }
     }

@@ -205,9 +205,15 @@ static LataGuestMemStatus translate_one(LataMachine *m, CPUARMState *env,
     uint32_t need = is_write ? (ARM64_ACCESS_WRITE | ARM64_ACCESS_READ)
                              : ARM64_ACCESS_READ;
     uint64_t page_end = (vaddr & ~UINT64_C(0xfff)) + 0x1000u;
-    /* LDTR/STTR see the EL0 view of the mapping unless UAO restores the
-     * privileged one; PAN does not apply to them. */
-    bool user_view = is_unpriv && (env->pstate & LATA_PSTATE_UAO) == 0;
+    /* The permission view follows the whole access context, not just the
+     * unpriv flag: an EL0 execution (pstate EL = 0) applies the EL0 rights
+     * to every plain access; LDTR/STTR at EL1+ request the EL0 view unless
+     * UAO restores the privileged one. */
+    uint32_t current_el = (env->pstate >> 2) & 3u;
+    bool user_view = (current_el == 0) ||
+                     (is_unpriv && (env->pstate & LATA_PSTATE_UAO) == 0);
+    /* PAN gates privileged data accesses only (EL1+, plain forms). */
+    bool priv_data = (current_el != 0) && !is_unpriv;
 
     if (vaddr + size > page_end) {
         return LATA_MEM_FAULT_ALIGNMENT; /* caller splits cross-page spans */
@@ -222,7 +228,7 @@ static LataGuestMemStatus translate_one(LataMachine *m, CPUARMState *env,
             /* PAN: a privileged data access to a mapping that grants EL0 the
              * right is a permission fault, whatever the EL1 rights say. It
              * can flip mid-TB, so it is never folded into the cached word. */
-            if (!is_unpriv && (env->pstate & LATA_PSTATE_PAN) != 0 &&
+            if (priv_data && (env->pstate & LATA_PSTATE_PAN) != 0 &&
                 (e->el0_perm & need & rw) != 0) {
                 return LATA_MEM_FAULT_PERMISSION;
             }
@@ -247,7 +253,7 @@ static LataGuestMemStatus translate_one(LataMachine *m, CPUARMState *env,
         if (r != ARM64_WALK_OK) {
             return walk_status(r);
         }
-        if (!is_unpriv && (env->pstate & LATA_PSTATE_PAN) != 0 &&
+        if (priv_data && (env->pstate & LATA_PSTATE_PAN) != 0 &&
             (tr.el0_perm & need &
              (ARM64_ACCESS_READ | ARM64_ACCESS_WRITE)) != 0) {
             return LATA_MEM_FAULT_PERMISSION; /* PAN: do not fill the TLB */
@@ -1053,6 +1059,15 @@ uint64_t lata_sysreg_read_hook(CPUARMState *env, const char *name)
     if (strcmp(name, "CNTP_CVAL_EL0") == 0) {
         return lata_timer_read_cval(t);
     }
+    if (strcmp(name, "CNTV_TVAL_EL0") == 0) {
+        return lata_timer_read_tval(&m->cpu[env->hartid].vtimer);
+    }
+    if (strcmp(name, "CNTV_CTL_EL0") == 0) {
+        return lata_timer_read_ctl(&m->cpu[env->hartid].vtimer);
+    }
+    if (strcmp(name, "CNTV_CVAL_EL0") == 0) {
+        return lata_timer_read_cval(&m->cpu[env->hartid].vtimer);
+    }
     if (strncmp(name, "TLBI_", 5) == 0) {
         return 0; /* write-only encodings read as zero here */
     }
@@ -1136,6 +1151,14 @@ void lata_sysreg_write_hook(CPUARMState *env, const char *name, uint64_t value)
             lata_timer_write_tval(t, (uint32_t)value);
         } else if (strcmp(name, "CNTP_CTL_EL0") == 0) {
             lata_timer_write_ctl(t, (uint32_t)value);
+        } else if (strcmp(name, "CNTV_TVAL_EL0") == 0) {
+            lata_timer_write_tval(&m->cpu[env->hartid].vtimer,
+                                  (uint32_t)value);
+        } else if (strcmp(name, "CNTV_CTL_EL0") == 0) {
+            lata_timer_write_ctl(&m->cpu[env->hartid].vtimer,
+                                 (uint32_t)value);
+        } else if (strcmp(name, "CNTV_CVAL_EL0") == 0) {
+            lata_timer_write_cval(&m->cpu[env->hartid].vtimer, value);
         }
     }
 }

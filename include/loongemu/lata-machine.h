@@ -205,6 +205,10 @@ typedef struct LataMachineCpu {
     uint8_t wfi;          /* set by helper_lata_wfi, cleared by a wake */
     /* Per-CPU EL1 physical timer (PPI 30 is banked per CPU). */
     LataTimer timer;
+    /* Per-CPU EL1 virtual timer (PPI 27). Linux prefers the virtual timer
+     * for its clockevent when the DT advertises the virtual PPI, so this
+     * bank must exist and share the same system counter. */
+    LataTimer vtimer;
 } LataMachineCpu;
 
 typedef struct LataMachineCpu LataMachineCpu;

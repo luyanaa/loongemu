@@ -1110,7 +1110,15 @@ static inline MemTxAttrs cpu_get_mem_attrs(CPUArchState *env)
 struct X86CPU { CPUX86State env; void *apic_state; uint64_t ucode_rev; };
 typedef struct X86CPU X86CPU;
 #define X86_CPU(cpu) ((X86CPU *)(cpu))
+/* env_archcpu: the x86 cast is the latx-only definition. When the LATA ARM
+ * compat header (lata/compat/target/arm/cpu.h) was included earlier in the
+ * TU - the machine/test builds do - it has already #undef'd and redefined
+ * the macro to &env->arm_cpu, which CPUX86State cannot answer; skip the
+ * redefinition in that case (also keeps -Wmacro-redefined quiet under
+ * -Werror). A latx TU that never sees the ARM header keeps the x86 cast. */
+#ifndef LATA_TARGET_ARM_CPU_H
 #define env_archcpu(env) ((X86CPU *)(env))
+#endif
 #define CPU(cs) ((CPUState *)(cs))
 #define CPU_NEXT(cs) ((CPUState *)0)
 typedef struct CPUState {
